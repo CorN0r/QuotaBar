@@ -12,7 +12,9 @@
 #endif
 #include <windows.h>
 #include "storage.hpp" // AppConfig/ProviderSnapshot/CacheData 完整定义
+#include "notify.hpp"
 #include "scheduler.hpp"
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -23,14 +25,17 @@ class HttpClient;
 class Overlay;
 class TaskbarSlot;
 class TrayUi;
+class FlyoutWnd;
 class NetWatch;   // Network List Manager 事件（app.cpp 内部实现）
 
 // 主窗口自定义消息号
-inline constexpr UINT kMsgHttpDone   = WM_APP + 1; // lParam = HttpEventMsg*（http.cpp 内部结构）
-inline constexpr UINT kMsgTrayNotify = WM_APP + 2; // 托盘回调（lParam = 鼠标/图标事件）
-inline constexpr UINT kMsgFullscreen = WM_APP + 3; // WinEvent → 全屏复查
-inline constexpr UINT kMsgNetChange  = WM_APP + 4; // 网络状态变化
-inline constexpr UINT kMsgShowDetail = WM_APP + 5; // 第二实例请求展示
+inline constexpr UINT kMsgHttpDone      = WM_APP + 1; // lParam = HttpEventMsg*（http.cpp 内部结构）
+inline constexpr UINT kMsgTrayNotify    = WM_APP + 2; // 托盘回调（lParam = 鼠标/图标事件）
+inline constexpr UINT kMsgFullscreen    = WM_APP + 3; // WinEvent → 全屏复查
+inline constexpr UINT kMsgNetChange     = WM_APP + 4; // 网络状态变化
+inline constexpr UINT kMsgShowDetail    = WM_APP + 5; // 第二实例请求展示
+inline constexpr UINT kMsgToggleFlyout  = WM_APP + 6; // P1 快览浮层切换
+inline constexpr int  kHotkeyPeek       = 1;          // 全局热键 Alt+Q
 inline constexpr UINT kTimerSched    = 1;          // 调度器合并定时器
 inline constexpr UINT kTimerFsCheck  = 2;          // F11 无前台切换的一次性复查
 inline constexpr UINT kTimerSlotPoll = 3;          // 任务栏内嵌槽 1s 轮询（仅 Embed 期）
@@ -41,14 +46,6 @@ struct AccountState {
     AccountConfig cfg;
     std::string key;
     ProviderSnapshot snap;
-};
-
-// 阈值通知跟踪（逐账户；B 迭代 2026-09-15 起含重置恢复检测）
-struct NotifyTrack {
-    std::string id;
-    bool below_fired = false;   // 阈值滞回：已提醒、未回升
-    int32_t last_pct = -1;      // 上次已知最小剩余%（-1=未知）
-    int64_t last_reset = 0;     // 上次主窗口 reset_at_utc（变化 + 上期低额 → 已重置提醒）
 };
 
 class App : public ISchedulerHost {
@@ -72,18 +69,36 @@ public:
     std::string GetAccountId(const AccountConfig& acc) override; // Codex: ChatGPT-Account-Id
     std::string GetEndpointBase(const AccountConfig& acc) override; // Antigravity: 本机 hub 基址
     void OnSnapshotsChanged(bool cache_dirty) override;
+    void OnAihotMonitorChanged(const AihotResetSource& source, const AihotResetFeed& feed) override;
     void OnNotifyThreshold(const AccountConfig& acc) override;
     bool IsShuttingDown() const override { return shutting_down_; }
 
-    // ---- 命令（托盘菜单/主窗口转发） ----
+    // ---- 命令（托盘菜单/浮层/热键/主窗口转发） ----
     void CmdRefreshAll();
+    void CmdToggleFlyout(const RECT& anchor_rc); // P1 锚定切换 Quick Peek 浮层
+    void CmdToggleFlyoutAuto();                  // 按嵌入条位置或工作区右下角切换浮层
+    void CmdShowContextMenu(POINT screen_pt);    // 弹出托盘同款快捷菜单
     void CmdToggleDetail();      // 详情面板开关
     void CmdOpenQuota();         // 主窗口·额度详情（卡片=账户设置）
+    void CmdOpenQuotaAdd();      // 主窗口·额度详情并展开添加面板
+    void CmdInspectAccount(const std::string& account_id); // P2：打开工作室并检查指定账户
     void CmdOpenDisplay();       // 显示设置
     void CmdTogglePause();
     void CmdToggleTrayOnly();
     void CmdClearLocalData();    // 弹出确认后清空本机数据
     void CmdExit();
+    // 设置页「测试提醒」按钮：按当前 reset_popup_mode 立即触发一条耗尽恢复测试提醒，返回回显文案
+    std::wstring CmdTestResetNotify();
+    bool HotkeyRegistered() const { return hotkey_registered_; }
+    void SyncGlobalHotkey();     // 按 cfg_.query.hotkey_enabled 注册/注销 Alt+Q
+
+    // P2：检查器实时「测试连接」异步探活（走 WinHTTP 工作线程，不阻塞 UI）
+    using ProbeFn = std::function<void(bool ok, const std::wstring& msg)>;
+    bool TestAccountKey(AccountType type, const std::string& key, ProbeFn cb);
+    // P2：原地直操定位模式（嵌入条/浮条/圆环免按 Ctrl 直接拖动定位，松手即存）
+    void SetArrangeMode(bool on);
+    bool IsArrangeMode() const { return arrange_mode_; }
+    bool ResetDisplayPosition(); // 一键重置当前形态的默认屏幕位置
 
     // ---- 账户管理（UI 线程调用；变更即落盘并刷新显示） ----
     const std::vector<AccountState>& Accounts() const { return accounts_; }
@@ -101,12 +116,15 @@ public:
     // 修改别名/Key（无 Key 类只改别名）；Key 变化递增 cred_rev、清旧数据、立即验证
     AccountCommit UpdateAccount(const std::string& id, const std::wstring& alias,
                                 const std::string& key);
-    // 即落盘开关三件套：返回 config.json 落盘结果（false=写入失败，UI 回显；无改动返回 true）
-    bool SetAccountEnabled(const std::string& id, bool on);   // 启用（查询+常驻条）
-    bool SetAccountVisible(const std::string& id, bool on);   // 卡片显隐
+    // 即落盘开关：返回 config.json 落盘结果（false=写入失败，UI 回显；无改动返回 true）
+    bool SetAccountEnabled(const std::string& id, bool on);   // 启用/暂停（兼容保留）
+    bool SetAccountVisible(const std::string& id, bool on);   // 卡片显隐（兼容保留）
+    bool SetAccountScope(const std::string& id, AccountScope scope); // 单一三态（钉任务栏/仅面板/暂停）
     // 低额预警阈值（百分比账户）：0=继承全局 1=关闭 5..95=自定义；即落盘
     bool SetAccountAlertPct(const std::string& id, int pct);
-    // 卡片拖拽排序（F3）：把账户移到可见序列第 vis_to 位；即落盘并刷新
+    // 低额预警阈值（金额账户 CNY）：0=继承全局 <0=关闭 >0=自定义 ¥；即落盘
+    bool SetAccountAlertCny(const std::string& id, double cny);
+    // 卡片拖拽排序（F3）：把账户移到活动可见序列第 vis_to 位；即落盘并刷新
     // 返回 config+secrets 双落盘结果（secrets 失败意味着密钥对位未重写，UI 必须回显）
     bool MoveAccountOrder(const std::string& id, int vis_to);
 
@@ -115,13 +133,17 @@ public:
     bool CommitConfig(const AppConfig& next);
 
     // ---- 展示辅助（tray_ui 用） ----
-    // 详情卡片（visible_only=true 仅返回 card_visible 账户；false 含隐藏卡）
-    std::vector<DetailCard> DetailCards(bool visible_only) const;
-    // 账户视图（供显示构建器：常驻条/圆环/提示传 enabled；详情页传 visible）
+    // 详情卡片（active_only=true 仅返回 enabled 活动账户；false 含暂停账户）
+    std::vector<DetailCard> DetailCards(bool active_only) const;
+    // 账户视图（供显示构建器）
     std::vector<AccountView> AccountViews(bool enabled_only, bool visible_only) const;
+    // 常驻任务栏/浮件/圆环/托盘提示视图：仅 enabled && hud_pinned 的账户
+    std::vector<AccountView> HudAccountViews() const;
     std::wstring TipText() const { return TipText_(); }
     // 用量历史（A 迭代；详情卡片趋势带数据源；只读）
     const UsageHistory& History() const { return history_; }
+    void StartAihotMonitor() { sched_->StartAihotMonitor(); }
+    const AihotResetFeeds& AihotFeeds() const { return sched_->AihotFeeds(); }
     bool AccountHasTrendFor(const std::string& id) const;
     // 嵌入条水平偏移实时预览(不落盘;对话框保存走 CommitConfig)
     void SetSlotOffsetDip(int dip) {
@@ -164,14 +186,19 @@ private:
     void SaveHistoryNow(bool force = false); // 历史落盘（≥5 分钟合并；退出 force）
     void RecordHistoryNewData(); // 成功快照 → 追加采样（含去重）+ 合并落盘
     void ApplySystemTheme_();    // 读系统深浅色 → SetUiTheme + 菜单/DWM 刷新
-    void Notify_(const wchar_t* title, const std::wstring& body); // Toast 优先，气球兜底
-    NotifyTrack* FindTrack_(const std::string& id); // 惰性建（账户删除时清理）
+    // Toast 优先，气球兜底；返回 true=Win11 Toast 已发送，false=已回落托盘气球
+    bool Notify_(const wchar_t* title, const std::wstring& body,
+                 notify::ToastStyle style = notify::ToastStyle::Silent);
+    void UpdateAihotPopup();
+    void ConfirmAihotNotice();
+    notify::AccountNotifyTrack* FindTrack_(const std::string& id); // 惰性建（账户删除/换 Key 清理）
     bool SaveSecretsNow();       // 按账户列表写 secrets.dat
     void SyncCfgAccounts_();     // accounts_ → cfg_.accounts（提交/落盘前同步）
     void FullscreenEvent();
     void BeginShutdown();
     std::wstring TipText_() const;          // 托盘悬停摘要
     bool SaveConfigIfDirty_();              // 需要时落盘 config.json
+    void OnProbeResponse_(HttpResponse&& r); // P2 实时连接探活回调处理
 
     // 成员
     HINSTANCE inst_ = nullptr;
@@ -187,12 +214,22 @@ private:
     std::unique_ptr<TaskbarSlot> slot_;
     DisplayMode last_text_mode_ = DisplayMode::Free; // 「仅托盘」往返记忆
     std::unique_ptr<TrayUi> tray_;
+    std::unique_ptr<FlyoutWnd> flyout_;
+    std::unique_ptr<notify::ResetPopupWnd> reset_popup_;
+    std::unique_ptr<notify::ResetPopupWnd> aihot_popup_;
     std::unique_ptr<NetWatch> net_;
+    bool hotkey_registered_ = false;
+    bool arrange_mode_ = false;
+    int64_t probe_req_id_ = 0;
+    AccountType probe_type_ = AccountType::Kimi;
+    ProbeFn probe_cb_;
     HWINEVENTHOOK fs_hook_ = nullptr;
     bool shutting_down_ = false;
     bool config_dirty_ = false;
     bool cache_dirty_ = false;
-    std::vector<NotifyTrack> notify_;  // 阈值滞回 + 重置检测（逐账户）
+    std::vector<notify::AccountNotifyTrack> notify_;  // 阈值滞回 + 逐窗口重置检测（逐账户）
+    AihotNotifiedEvents aihot_notified_;
+    AihotNoticeQueue aihot_pending_;
     int64_t last_cache_save_mono_ = 0;
     int64_t exit_deadline_mono_ = 0;
     UINT taskbar_created_msg_ = 0;

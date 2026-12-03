@@ -1,6 +1,7 @@
 // storage.hpp — %LOCALAPPDATA%\QuotaBar\ 下的 config.json / secrets.dat / cache.json。
 // 写入一律"临时文件 + 原子替换"；secrets.dat 用 DPAPI 当前用户范围加密。
 #pragma once
+#include "aihot.hpp"
 #include "config.hpp"
 #include "state.hpp"
 #include <string>
@@ -27,10 +28,16 @@ bool LoadSecrets(const std::vector<AccountConfig>& accounts, std::vector<std::st
 bool SaveSecrets(const std::vector<AccountConfig>& accounts,
                  const std::vector<std::string>& keys);
 
-// cache.json：最近成功快照（无凭证；codex 不入盘），按账户 id 存
+// cache.json：最近成功快照、AIHOT 提醒去重记录和待确认队列，均不含凭证
 struct CacheData {
     std::vector<ProviderSnapshot> items; // 各账户最近快照（account_id 路由）
     int64_t saved_at_utc = 0;
+    AihotNotifiedEvents aihot_notified;
+    AihotNoticeQueue aihot_pending;
+};
+struct CacheJson {
+    static std::string Dump(const CacheData& c);
+    static bool Parse(std::string_view text, CacheData& c);
 };
 bool LoadCache(CacheData& c);
 bool SaveCache(const CacheData& c);      // 失败静默（缓存非关键路径）

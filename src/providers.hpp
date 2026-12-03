@@ -23,7 +23,9 @@
 #pragma once
 #include "config.hpp" // AccountType（账户类型 → 适配器分派）
 #include "state.hpp"
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace qb {
@@ -68,6 +70,9 @@ wchar_t ProviderBadgeOf(AccountType t);         // K/C/G/D（品牌徽章字母�
 const char* ProviderConsoleUrl(AccountType t);  // 控制台 URL（ASCII）
 const char* ProviderDefaultAlias(AccountType t); // 默认别名（UTF-8）
 bool ProviderUsesApiKey(AccountType t);         // false=codex（免密直连 auth.json）
+// 剪贴板/粘贴 API Key 智能识别平台（纯函数，selftest 覆盖）：
+//   sk-kimi-... → Kimi；<id>.<secret>（智谱点分隔格式）→ GLM；其余 sk-... → DeepSeek。
+std::optional<AccountType> GuessProviderFromKey(std::string_view key);
 
 // local_base = 本机 hub 类 provider 的现场基址（"http://127.0.0.1:<port>",随 hub 重启变化,
 // 由调度器经宿主解析后传入）;其余类型忽略该参数,返回固定地址。

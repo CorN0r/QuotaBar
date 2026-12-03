@@ -149,8 +149,10 @@ COLORREF ValueColor(const DisplayOptions& opt, COLORREF base, bool is_low, bool 
 // 状态告警色（需更新密钥/接口变化等）：始终生效，不受 low_quota_color 影响。
 COLORREF WarnColor(const DisplayOptions& opt, COLORREF base);
 // 逐账户低额阈值（百分比窗口）：alert_pct 0=继承全局 1=关闭(返回 -1) 5..95=自定义。
-// 金额账户只在 ==1 时视为关闭（余额阈值无逐账户自定义项）。
+// 金额账户只在 ==1 时视为关闭（或 alert_cny < 0）。
 int EffectiveLowPct(const struct AccountConfig& a, int global_pct);
+// 逐账户低额阈值（金额账户 CNY）：alert_cny <0 或 alert_pct==1 → 关闭(-1)；>0=自定义；0=继承全局。
+double EffectiveLowCny(const struct AccountConfig& a, double global_cny);
 
 // 圆环模式条目：一个厂商一环。环弧=剩余比例，环心=数值文本，环顶压产品首字母徽章。
 // 颜色由 state 层按主题/低额状态算好（COLORREF 无 alpha，透明度由 overlay 按状态叠加）。
@@ -206,18 +208,46 @@ struct DetailWindowRow {
     DetailTone tone = DetailTone::Neutral; // 值文本/环色（低额琥珀、耗尽红）
     float ring_percent = -1.0f;  // >=0 画状态环；-1 无比例语义（金额/次数只画轨道）
 };
+// ---------- 续航 vs 重置 时间赛跑结论（P0.1，纯函数 selftest 覆盖） ----------
+enum class RunwayVerdict { None, PaceHealthy, Safe, Tight, WillDeplete };
+struct RunwayStatus {
+    RunwayVerdict verdict = RunwayVerdict::None;
+    float remaining_pct = -1.0f;    // 0..100（剩余额度占比）
+    float time_left_pct = -1.0f;    // 0..100（距离重置剩余时间占窗口总时长比例；<0=未知）
+    int64_t reset_left_sec = 0;     // 距下次重置秒数
+    int64_t margin_sec = 0;         // eta - reset_left_sec（>0 富余，<0 提前耗尽）
+    std::wstring summary;           // 决策短语："稳撑至重置" / "安全垫仅剩 X" / "预计提前 X 耗尽"
+    DetailTone tone = DetailTone::Neutral;
+};
+struct DepletionEstimate;
+RunwayStatus ComputeRunwayVerdict(int remaining_pct, bool tiny_positive,
+                                  int64_t duration_sec, int64_t reset_left_sec,
+                                  const DepletionEstimate& est);
+
+// 卡片次级池/明细条（P0.2：把 Antigravity Claude/GPT 池、GLM 月度 MCP、DeepSeek 拆账提权出 ⓘ）
+struct DetailSubPool {
+    std::wstring name;              // "Claude / GPT" / "月度 MCP" / "余额构成" / "其它池"
+    std::wstring summary;           // "5h 100% · 周 100%" / "剩余 120 次" / "赠金 ¥X · 充值 ¥Y"
+    DetailTone tone = DetailTone::Neutral;
+    float ring_percent = -1.0f;     // >=0 可绘制迷你进度条
+};
+
 struct DetailCard {
-    wchar_t badge = 0;           // 平台字母 K/D/C/G
+    wchar_t badge = 0;           // 平台字母 K/D/C/G/A
     COLORREF accent = 0;         // 品牌徽章色
     std::wstring title;          // 账户别名
     std::wstring subtitle;       // 类型说明："Kimi Code 周期额度" / "ChatGPT 订阅"…
     std::string account_id;      // 所属账户（UI 展开设置/删除卡片路由用）
-    bool uses_api_key = true;    // false=codex（设置区显示 auth.json 状态而非 Key 输入）
+    AccountScope scope = AccountScope::Pinned; // 单一三态（常驻任务栏/仅面板/已暂停）
+    bool uses_api_key = true;    // false=无 Key 类（codex/antigravity）
     std::wstring status_text;    // "正常" / "查询中" / "凭证失效/权限不足"…
     DetailTone status_tone = DetailTone::Muted;
     bool unconfigured = false;   // 未配置：主体显示配置引导
     bool dimmed = false;         // 查询暂停 → 整卡半透明
-    std::vector<DetailWindowRow> rows; // 最多取 3 行（构建器内截断）
+    std::vector<DetailWindowRow> rows; // 主数值区最多 2~3 行
+    RunwayStatus runway;         // 续航 vs 重置赛跑结论（百分比窗口类有效）
+    std::vector<DetailSubPool> sub_pools; // 次级池/拆账条（主视图平权展示）
+    int64_t nearest_reset_sec = 0; // 该账户最近一次重置倒计时秒数（页头摘要用）
     std::wstring note;           // 一行补充：错误信息/口径说明/月池状态
     std::wstring last_update;    // "最后成功 14:32" / "最后尝试 …（未成功）"；空=从未查询
     const char* console_url = nullptr; // 控制台 URL（ASCII 字面量）
@@ -232,6 +262,11 @@ struct DetailCard {
 std::vector<DetailCard> BuildDetailCards(const std::vector<AccountView>& accounts,
                                          int64_t now_unix, int interval_sec,
                                          const struct UsageHistory* hist = nullptr);
+
+// 快览浮层单行重置时间文案（纯函数，selftest 覆盖）：
+// 从主窗口（最多前 2 窗，与浮层数值行一致）提取有效倒计时，如
+// "5h 剩余2小时15分重置 · 7d 剩余5天8小时重置"；无可用重置时间（金额类/未配置/未知）返回空串。
+std::wstring FormatFlyoutResetText(const DetailCard& card);
 
 const char* FetchStatusText(FetchStatus s); // 中文短语（详情用）
 

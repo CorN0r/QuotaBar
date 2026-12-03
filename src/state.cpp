@@ -336,6 +336,79 @@ int EffectiveLowPct(const AccountConfig& a, int global_pct) {
     if (a.alert_pct >= 5 && a.alert_pct <= 95) return a.alert_pct;
     return global_pct;                                     // 0=继承全局
 }
+double EffectiveLowCny(const AccountConfig& a, double global_cny) {
+    if (a.alert_cny < 0.0 || a.alert_pct == 1) return -1.0; // 用户关闭（兼容旧 alert_pct==1）
+    if (a.alert_cny > 0.0) return a.alert_cny;              // 逐账户自定义
+    return global_cny;                                      // 0=继承全局
+}
+
+RunwayStatus ComputeRunwayVerdict(int remaining_pct, bool tiny_positive,
+                                  int64_t duration_sec, int64_t reset_left_sec,
+                                  const DepletionEstimate& est) {
+    RunwayStatus out;
+    if (remaining_pct < 0) return out;
+    const bool depleted = remaining_pct == 0 && !tiny_positive;
+    out.remaining_pct = tiny_positive ? 0.5f : (float)std::min(std::max(remaining_pct, 0), 100);
+    out.reset_left_sec = reset_left_sec > 0 ? reset_left_sec : 0;
+    if (duration_sec > 0 && reset_left_sec > 0) {
+        double frac = 100.0 * (double)reset_left_sec / (double)duration_sec;
+        out.time_left_pct = (float)std::min(std::max(frac, 0.0), 100.0);
+    }
+    if (depleted) {
+        out.verdict = RunwayVerdict::WillDeplete;
+        out.tone = DetailTone::Bad;
+        if (reset_left_sec > 0) {
+            out.summary = L"已耗尽 · " +
+                          Utf8ToWide(FormatRemainingZh(reset_left_sec, reset_left_sec <= 86400)) +
+                          L"后重置";
+        } else {
+            out.summary = L"当前窗口已耗尽";
+        }
+        return out;
+    }
+    if (est.valid && est.eta_seconds > 0 && reset_left_sec > 0) {
+        out.margin_sec = est.eta_seconds - reset_left_sec;
+        if (out.margin_sec >= 1800) {
+            out.verdict = RunwayVerdict::Safe;
+            out.tone = DetailTone::Ok;
+            out.summary = L"稳撑至重置";
+        } else if (out.margin_sec >= 0) {
+            out.verdict = RunwayVerdict::Tight;
+            out.tone = DetailTone::Warn;
+            int64_t m = std::max<int64_t>(out.margin_sec, 60);
+            out.summary = L"安全垫仅剩 " + Utf8ToWide(FormatRemainingZh(m, true));
+        } else {
+            const int64_t short_sec = -out.margin_sec;
+            out.verdict = RunwayVerdict::WillDeplete;
+            out.tone = (short_sec > reset_left_sec / 2 || remaining_pct <= 15) ? DetailTone::Bad
+                                                                               : DetailTone::Warn;
+            out.summary = L"预计提前 " +
+                          Utf8ToWide(FormatRemainingZh(short_sec, short_sec <= 6LL * 3600)) +
+                          L" 耗尽";
+        }
+        return out;
+    }
+    if (est.valid && est.eta_seconds > 0 && est.eta_seconds <= 24LL * 3600) {
+        out.verdict = RunwayVerdict::Tight;
+        out.tone = DetailTone::Warn;
+        out.summary = L"按当前速率约 " +
+                      Utf8ToWide(FormatRemainingZh(est.eta_seconds, est.eta_seconds <= 6LL * 3600)) +
+                      L" 后用尽";
+        return out;
+    }
+    if (out.time_left_pct >= 0.0f) {
+        out.verdict = RunwayVerdict::PaceHealthy;
+        if (out.remaining_pct >= out.time_left_pct) {
+            out.tone = DetailTone::Ok;
+            out.summary = L"余量充裕 · 节奏健康";
+        } else {
+            out.tone = remaining_pct <= 20 ? DetailTone::Warn : DetailTone::Neutral;
+            out.summary = L"消耗略快于周期进度";
+        }
+        return out;
+    }
+    return out;
+}
 
 const MoneyBalance* PrimaryBalance(const std::vector<MoneyBalance>& balances) {
     for (const auto& b : balances)
@@ -447,12 +520,13 @@ static std::vector<DisplaySegment> BuildAccountLine(const AccountView& av,
                 bool low = false, empty = false;
                 Decimal zero{}; zero.valid = true;
                 if (primary->currency == "CNY") {
-                    // 阈值来自设置（CNY 口径），十进制比较；alert_pct=1 视为逐账户关闭
-                    if (a.alert_pct == 1) {
+                    // 阈值来自逐账户/全局设置（CNY 口径），十进制比较
+                    const double eff_cny = EffectiveLowCny(a, opt.low_money_cny);
+                    if (eff_cny < 0.0) {
                         low = false;
                     } else {
                         char thr_buf[32];
-                        sprintf_s(thr_buf, "%.2f", opt.low_money_cny);
+                        sprintf_s(thr_buf, "%.2f", eff_cny);
                         Decimal thr = ParseDecimal(thr_buf);
                         low = primary->has_total && CompareDecimal(d, thr) <= 0 &&
                               CompareDecimal(d, zero) > 0;
@@ -763,9 +837,10 @@ std::vector<RingItem> BuildRingItems(const std::vector<AccountView>& accounts,
                         it.full_ring = true; // 金额无比例语义:满环只表达状态色
                         Decimal zero{};
                         zero.valid = true;
-                        if (a.alert_pct != 1) { // alert_pct=1：逐账户关闭低额判定
+                        const double eff_cny = EffectiveLowCny(a, opt.low_money_cny);
+                        if (eff_cny >= 0.0) { // 逐账户/全局低额判定
                             char thr_buf[32];
-                            sprintf_s(thr_buf, "%.2f", opt.low_money_cny);
+                            sprintf_s(thr_buf, "%.2f", eff_cny);
                             Decimal thr = ParseDecimal(thr_buf);
                             it.low = primary->has_total && CompareDecimal(d, thr) <= 0 &&
                                      CompareDecimal(d, zero) > 0;
@@ -908,6 +983,71 @@ void FillCardTrend(DetailCard& c, const AccountConfig& a, int64_t now_unix,
         }
     }
 }
+
+// 续航赛跑结论填充（P0.1：结合主窗口实时余量、重置倒计时与历史消耗速率）
+void FillCardRunway(DetailCard& c, const AccountConfig& a, const ProviderSnapshot& s,
+                    int64_t now_unix, const UsageHistory* hist) {
+    if (a.type == AccountType::Deepseek || s.status == FetchStatus::Unconfigured) return;
+    const char *k1 = nullptr, *k2 = nullptr;
+    PrimaryWindowKeys(a.type, &k1, &k2);
+    auto find_win = [&](const char* key) -> const QuotaWindow* {
+        if (!key) return nullptr;
+        const std::string kp = std::string(key) + "_";
+        for (const auto& w : s.windows) {
+            if (w.availability != Availability::Known || w.remaining_percent < 0) continue;
+            if (w.stable_key == key || StartsWith(w.stable_key, kp)) return &w;
+        }
+        return nullptr;
+    };
+    auto eval_win = [&](const QuotaWindow* pw) -> RunwayStatus {
+        if (!pw) return {};
+        int64_t dur = pw->duration_seconds;
+        if (dur <= 0) {
+            if (pw->stable_key == "codex_5h" || pw->stable_key == "glm_5h" ||
+                pw->stable_key == "ag_5h" || StartsWith(pw->stable_key, "kimi_rolling")) {
+                dur = 5LL * 3600;
+            } else if (pw->stable_key == "codex_7d" || pw->stable_key == "glm_week" ||
+                       pw->stable_key == "ag_week" || pw->stable_key == "kimi_weekly") {
+                dur = 7LL * 86400;
+            }
+        }
+        int64_t reset_left = (pw->has_reset && pw->reset_at_utc > now_unix)
+                                 ? (pw->reset_at_utc - now_unix)
+                                 : 0;
+        DepletionEstimate est;
+        if (hist) {
+            if (const AccountHistory* h = hist->Find(a.id)) {
+                for (const auto& wh : h->windows) {
+                    if (wh.stable_key == pw->stable_key && wh.samples.size() >= 3) {
+                        est = EstimateDepletion(wh.samples, now_unix);
+                        break;
+                    }
+                }
+            }
+        }
+        return ComputeRunwayVerdict(pw->remaining_percent, pw->tiny_positive, dur, reset_left,
+                                    est);
+    };
+
+    const QuotaWindow* w1 = find_win(k1);
+    const QuotaWindow* w2 = find_win(k2);
+    RunwayStatus rw = eval_win(w1);
+    // 5h 窗口满额未动时部分平台（如 GLM / Antigravity）不返回 resetTime，
+    // 此时回退用 7d 窗口评估续航赛跑条，避免卡片续航条消失
+    if (rw.verdict == RunwayVerdict::None && w2) rw = eval_win(w2);
+    // 两窗均未动（100% 且均无 resetTime）：给出满额可用状态，保持视觉一致
+    if (rw.verdict == RunwayVerdict::None) {
+        const QuotaWindow* pw = w1 ? w1 : w2;
+        if (pw && pw->remaining_percent == 100 && !pw->tiny_positive) {
+            rw.verdict = RunwayVerdict::PaceHealthy;
+            rw.remaining_pct = 100.0f;
+            rw.time_left_pct = -1.0f;
+            rw.tone = DetailTone::Ok;
+            rw.summary = L"满额可用";
+        }
+    }
+    c.runway = std::move(rw);
+}
 } // namespace
 
 // ---------- 详情仪表盘卡片 ----------
@@ -1021,6 +1161,7 @@ std::vector<DetailCard> BuildDetailCards(const std::vector<AccountView>& account
         c.title = Utf8ToWide(a.alias.empty() ? ProviderDefaultAlias(a.type) : a.alias);
         c.subtitle = type_subtitle(a.type);
         c.account_id = a.id;
+        c.scope = a.Scope();
         c.uses_api_key = ProviderUsesApiKey(a.type);
         c.console_url = ProviderConsoleUrl(a.type);
         return c;
@@ -1093,11 +1234,15 @@ std::vector<DetailCard> BuildDetailCards(const std::vector<AccountView>& account
                         if (b.currency == "CNY" && b.has_total) {
                             Decimal zero{};
                             zero.valid = true;
-                            char thr_buf[32];
-                            sprintf_s(thr_buf, "%.2f", kLowCny);
-                            Decimal thr = ParseDecimal(thr_buf);
+                            const double eff_cny = EffectiveLowCny(a, kLowCny);
                             const bool empty = CompareDecimal(d, zero) <= 0;
-                            const bool low = !empty && CompareDecimal(d, thr) <= 0;
+                            bool low = false;
+                            if (!empty && eff_cny >= 0.0) {
+                                char thr_buf[32];
+                                sprintf_s(thr_buf, "%.2f", eff_cny);
+                                Decimal thr = ParseDecimal(thr_buf);
+                                low = CompareDecimal(d, thr) <= 0;
+                            }
                             r.tone = empty ? DetailTone::Bad : (low ? DetailTone::Warn
                                                                     : DetailTone::Neutral);
                         }
@@ -1112,6 +1257,24 @@ std::vector<DetailCard> BuildDetailCards(const std::vector<AccountView>& account
                     for (const auto& b : s.balances) {
                         if ((b.has_granted || b.has_topped) && b.currency == "CNY") {
                             note_parts.push_back(L"总额已含赠金/充值拆分，不重复相加");
+                            // P0.2 次级条提权：将赠金/充值拆账展示在卡片表层
+                            std::wstring split;
+                            if (b.has_granted && !b.granted_raw.empty()) {
+                                Decimal gd = ParseDecimal(b.granted_raw);
+                                if (gd.valid)
+                                    split += L"赠金 " + Utf8ToWide(FormatMoney(gd, b.currency));
+                            }
+                            if (b.has_topped && !b.topped_raw.empty()) {
+                                Decimal td = ParseDecimal(b.topped_raw);
+                                if (td.valid) {
+                                    if (!split.empty()) split += L" · ";
+                                    split += L"充值 " + Utf8ToWide(FormatMoney(td, b.currency));
+                                }
+                            }
+                            if (!split.empty()) {
+                                c.sub_pools.push_back(
+                                    {L"余额构成", std::move(split), DetailTone::Neutral, -1.0f});
+                            }
                             break;
                         }
                     }
@@ -1137,6 +1300,24 @@ std::vector<DetailCard> BuildDetailCards(const std::vector<AccountView>& account
                 } else {
                     fill_status(c, s);
                     push_ordered_rows(c, s, "glm_5h", "glm_week");
+                    // P0.2：月度 MCP 次数提权为卡片表层次级条（主数值区 2 格仅画 5h/周）
+                    if (const QuotaWindow* mw = s.FindWindow("glm_month")) {
+                        if (mw->availability == Availability::Known && mw->has_remaining) {
+                            char buf[48];
+                            sprintf_s(buf, "剩余 %.0f 次", mw->remaining);
+                            DetailTone mt = DetailTone::Neutral;
+                            float mp = mw->remaining_percent >= 0
+                                           ? (mw->tiny_positive ? 1.0f : (float)mw->remaining_percent)
+                                           : -1.0f;
+                            if (mw->remaining_percent == 0 && !mw->tiny_positive)
+                                mt = DetailTone::Bad;
+                            else if (LowPercent(*mw, kLowPct))
+                                mt = DetailTone::Warn;
+                            else if (mp >= 0)
+                                mt = DetailTone::Ok;
+                            c.sub_pools.push_back({L"月度 MCP", Utf8ToWide(buf), mt, mp});
+                        }
+                    }
                     if (!s.error_text.empty()) c.note = Utf8ToWide(s.error_text);
                     else if (s.status == FetchStatus::AuthError)
                         c.note = L"凭证失效：展开「设置」更新 Key 后恢复查询。";
@@ -1161,24 +1342,52 @@ std::vector<DetailCard> BuildDetailCards(const std::vector<AccountView>& account
                     } else if (s.status == FetchStatus::AuthError) {
                         notes.push_back(L"连接已失效：Antigravity 重启后约一分钟内自动重连。");
                     }
-                    // Claude&GPT 模型池额度独立,以文字补全
+                    // Claude&GPT 模型池额度独立：P0.2 提权为卡片主视图次级条，同时保留 ⓘ 注解
                     const QuotaWindow* p5 = s.FindWindow("ag_3p_5h");
                     const QuotaWindow* pw = s.FindWindow("ag_3p_week");
                     if (p5 || pw) {
                         std::wstring pool = L"Claude/GPT 池：";
-                        if (p5) pool += L"5h " + PercentText(*p5);
-                        if (p5 && pw) pool += L" · ";
-                        if (pw) pool += L"周 " + PercentText(*pw);
+                        std::wstring sum;
+                        int min_p = 101;
+                        bool any_empty = false;
+                        if (p5) {
+                            sum += L"5h " + PercentText(*p5);
+                            if (p5->remaining_percent >= 0) {
+                                min_p = std::min(min_p, (int)p5->remaining_percent);
+                                if (p5->remaining_percent == 0 && !p5->tiny_positive)
+                                    any_empty = true;
+                            }
+                        }
+                        if (p5 && pw) sum += L" · ";
+                        if (pw) {
+                            sum += L"周 " + PercentText(*pw);
+                            if (pw->remaining_percent >= 0) {
+                                min_p = std::min(min_p, (int)pw->remaining_percent);
+                                if (pw->remaining_percent == 0 && !pw->tiny_positive)
+                                    any_empty = true;
+                            }
+                        }
+                        pool += sum;
                         notes.push_back(std::move(pool));
+                        DetailTone pt = any_empty ? DetailTone::Bad
+                                                  : (min_p <= kLowPct ? DetailTone::Warn
+                                                                      : DetailTone::Ok);
+                        c.sub_pools.push_back(
+                            {L"Claude / GPT", std::move(sum), pt,
+                             min_p <= 100 ? (float)min_p : -1.0f});
                     }
-                    // 契约外的新池（argon-*/carbon-* 等未映射桶）同样进注解,不静默丢弃
+                    // 契约外的新池（argon-*/carbon-* 等未映射桶）同样进次级条与注解,不静默丢弃
                     std::wstring others;
                     for (const auto& w : s.windows) {
                         if (!StartsWith(w.stable_key, "ag_other_")) continue;
                         if (!others.empty()) others += L" · ";
                         others += Utf8ToWide(w.label) + L" " + PercentText(w);
                     }
-                    if (!others.empty()) notes.push_back(L"其它池：" + others);
+                    if (!others.empty()) {
+                        notes.push_back(L"其它池：" + others);
+                        c.sub_pools.push_back(
+                            {L"其它池", std::move(others), DetailTone::Neutral, -1.0f});
+                    }
                     notes.push_back(L"仅百分比口径（hub 不返回绝对额度）。");
                     for (size_t i = 0; i < notes.size(); ++i) {
                         if (i) c.note += L"；";
@@ -1188,11 +1397,52 @@ std::vector<DetailCard> BuildDetailCards(const std::vector<AccountView>& account
                 break;
             }
         }
+        // 最近一次重置倒计时（供页头异常优先摘要使用）
+        for (const auto& w : s.windows) {
+            if (w.availability == Availability::Known && w.has_reset && w.reset_at_utc > now_unix) {
+                int64_t left = w.reset_at_utc - now_unix;
+                if (c.nearest_reset_sec == 0 || left < c.nearest_reset_sec)
+                    c.nearest_reset_sec = left;
+            }
+        }
         c.last_update = last_update_text(s);
         FillCardTrend(c, a, now_unix, hist);
+        FillCardRunway(c, a, s, now_unix, hist);
         out.push_back(std::move(c));
     }
 
+    return out;
+}
+
+std::wstring FormatFlyoutResetText(const DetailCard& card) {
+    if (card.badge == L'D' || card.rows.empty()) return {};
+    const size_t n = std::min<size_t>(card.rows.size(), 2);
+    std::wstring out;
+    const std::wstring kStaleSuffix = L" · 旧数据";
+    const std::wstring kPrefix = L"还有 ";
+    for (size_t k = 0; k < n; ++k) {
+        const DetailWindowRow& rw = card.rows[k];
+        std::wstring rt = rw.reset_text;
+        const size_t sp = rt.find(kStaleSuffix);
+        if (sp != std::wstring::npos) rt.resize(sp);
+        if (rt.empty() || rt == L"到期未知") continue;
+
+        std::wstring seg;
+        if (!rw.label.empty()) seg = rw.label + L" ";
+        if (rt == L"已到期") {
+            seg += L"已到期";
+        } else if (rt.compare(0, kPrefix.size(), kPrefix) == 0) {
+            std::wstring dur = rt.substr(kPrefix.size());
+            if (dur.compare(0, 2, L"不足") == 0)
+                seg += dur + L"后重置";
+            else
+                seg += L"剩余" + dur + L"重置";
+        } else {
+            seg += rt;
+        }
+        if (!out.empty()) out += L" · ";
+        out += seg;
+    }
     return out;
 }
 

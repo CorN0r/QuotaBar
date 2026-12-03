@@ -58,6 +58,33 @@ bool ProviderSingleCard(AccountType t) { return !ProviderUsesApiKey(t); }
 bool ProviderAlertCapable(AccountType t) {
     return t == AccountType::Kimi || t == AccountType::Glm || t == AccountType::Antigravity;
 }
+std::optional<AccountType> GuessProviderFromKey(std::string_view key) {
+    auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (!key.empty() && is_ws(key.front())) key.remove_prefix(1);
+    while (!key.empty() && is_ws(key.back())) key.remove_suffix(1);
+    if (key.size() < 6) return std::nullopt;
+    if (key.rfind("sk-kimi-", 0) == 0) return AccountType::Kimi;
+    if (key.rfind("sk-", 0) == 0) {
+        if (key.size() >= 8) return AccountType::Deepseek;
+        return std::nullopt;
+    }
+    // 智谱 bigmodel.cn API Key 典型形态：<hex/id>.<secret>（单个点分隔，两侧均为字母数字/_/-）
+    const size_t dot = key.find('.');
+    if (dot != std::string_view::npos && dot >= 8 && key.size() - dot - 1 >= 8 &&
+        key.find('.', dot + 1) == std::string_view::npos) {
+        auto ok_ch = [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   c == '_' || c == '-';
+        };
+        bool valid = true;
+        for (size_t i = 0; i < key.size(); ++i) {
+            if (i == dot) continue;
+            if (!ok_ch(key[i])) { valid = false; break; }
+        }
+        if (valid) return AccountType::Glm;
+    }
+    return std::nullopt;
+}
 
 // ---------- 适配器分派表（新增 provider 在此加一行） ----------
 // 品牌色原定义于 theme.hpp kBrand*（2026-09-18 迁入：视觉身份属平台常量，

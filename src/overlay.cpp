@@ -74,6 +74,13 @@ LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_LBUTTONUP:
             if (self && self->EndDrag()) return 0;
             return 0;
+        case WM_RBUTTONUP:
+        case WM_LBUTTONDBLCLK:
+            if (self && self->IsArrangeMode()) {
+                self->OnArrangeExit();
+                return 0;
+            }
+            return 0;
         case WM_CAPTURECHANGED:
             if (self) self->OnCaptureLost();
             return 0;
@@ -735,12 +742,45 @@ void Overlay::OnFullscreenCheck() {
     }
 }
 
-// ---------- Ctrl+拖动直接移动（2026-09-21 取代“进入调整”仪式流，拖完即存） ----------
-// 穿透窗口收不到鼠标：轮询计时器在“Ctrl 按下且光标悬停浮条”时临时取消穿透并画
-// 虚线框；按下即拖，松手按落位判定持久化（近任务栏自动吸附，否则自由位置）。
+// ---------- Ctrl+拖动直接移动 & P2 原地直操定位（浮条与圆环通用，松手即存） ----------
+void Overlay::SetArrangeMode(bool on) {
+    if (arrange_mode_ == on) return;
+    arrange_mode_ = on;
+    if (!hwnd_ || !visible_ || suppressed_ || cfg_.mode == DisplayMode::TrayOnly) {
+        if (!on && grabbable_) {
+            grabbable_ = false;
+            ApplyWindowStyle();
+            Paint();
+        }
+        return;
+    }
+    const bool can_drag =
+        cfg_.mode == DisplayMode::Free || cfg_.mode == DisplayMode::Rings;
+    grabbable_ = on && can_drag;
+    if (!on && dragging_) {
+        dragging_ = false;
+        if (GetCapture() == hwnd_) ReleaseCapture();
+    }
+    ApplyWindowStyle();
+    Paint();
+}
+
+void Overlay::OnArrangeExit() {
+    if (arrange_exit_cb_) arrange_exit_cb_();
+}
+
 void Overlay::TickGrab() {
-    if (!hwnd_ || !visible_ || suppressed_ || dragging_ ||
-        cfg_.mode != DisplayMode::Free) {
+    if (!hwnd_ || !visible_ || suppressed_ || dragging_) {
+        if (grabbable_ && !arrange_mode_) {
+            grabbable_ = false;
+            ApplyWindowStyle();
+            Paint();
+        }
+        return;
+    }
+    const bool can_drag =
+        cfg_.mode == DisplayMode::Free || cfg_.mode == DisplayMode::Rings;
+    if (!can_drag) {
         if (grabbable_) {
             grabbable_ = false;
             ApplyWindowStyle();
@@ -748,8 +788,8 @@ void Overlay::TickGrab() {
         }
         return;
     }
-    bool want = false;
-    if (GetAsyncKeyState(VK_CONTROL) < 0) {
+    bool want = arrange_mode_;
+    if (!want && cfg_.mode == DisplayMode::Free && GetAsyncKeyState(VK_CONTROL) < 0) {
         POINT pt{};
         RECT rc{};
         if (GetCursorPos(&pt) && GetWindowRect(hwnd_, &rc))
@@ -764,8 +804,10 @@ void Overlay::TickGrab() {
 
 bool Overlay::BeginDrag(LPARAM lparam) {
     (void)lparam;
-    if (!hwnd_ || !grabbable_ || dragging_ || !visible_ || suppressed_ ||
-        cfg_.mode != DisplayMode::Free)
+    const bool can_drag =
+        cfg_.mode == DisplayMode::Free ||
+        (arrange_mode_ && cfg_.mode == DisplayMode::Rings);
+    if (!hwnd_ || !grabbable_ || dragging_ || !visible_ || suppressed_ || !can_drag)
         return false;
     dragging_ = true;
     POINT cur{};
@@ -786,7 +828,12 @@ void Overlay::DragMove(LPARAM lparam) {
     if (!dragging_ || !hwnd_) return;
     POINT cur{};
     if (!GetCursorPos(&cur)) return;
-    saved_pos_ = {cur.x - grab_off_.x, cur.y - grab_off_.y};
+    if (cfg_.mode == DisplayMode::Rings) {
+        // 圆环固定贴靠任务栏上方：仅沿水平轴平滑跟手拖动
+        saved_pos_.x = cur.x - grab_off_.x;
+    } else {
+        saved_pos_ = {cur.x - grab_off_.x, cur.y - grab_off_.y};
+    }
     SetWindowPos(hwnd_, nullptr, saved_pos_.x, saved_pos_.y, 0, 0,
                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
@@ -802,16 +849,22 @@ bool Overlay::EndDrag() {
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(primary, &mi);
     tb = TaskbarRect();
-    const BarDrop drop = ResolveBarDrop(win, mi.rcWork, mi.rcMonitor, tb, dpi_);
-    cfg_.bar_snap = drop.snap;
-    cfg_.free_pos_x_dip = drop.free_pos_x_dip;
-    cfg_.free_pos_y_dip = drop.free_pos_y_dip;
-    cfg_.bar_snap_x_dip = drop.snap_x_dip;
-    cfg_.bar_snap_y_dip = drop.snap_y_dip;
-    grabbable_ = false; // Ctrl 仍按住时下一个轮询周期自然重回抓取态
+    if (cfg_.mode == DisplayMode::Rings) {
+        const int d = dpi_ > 0 ? dpi_ : 96;
+        int snap_x = (int)std::lround((double)(win.right - mi.rcMonitor.right) * 96.0 / (double)d);
+        cfg_.bar_snap_x_dip = std::min(std::max(snap_x, -200), 200);
+    } else {
+        const BarDrop drop = ResolveBarDrop(win, mi.rcWork, mi.rcMonitor, tb, dpi_);
+        cfg_.bar_snap = drop.snap;
+        cfg_.free_pos_x_dip = drop.free_pos_x_dip;
+        cfg_.free_pos_y_dip = drop.free_pos_y_dip;
+        cfg_.bar_snap_x_dip = drop.snap_x_dip;
+        cfg_.bar_snap_y_dip = drop.snap_y_dip;
+    }
+    grabbable_ = arrange_mode_; // 直操模式保持可再拖，普通 Ctrl 拖动交由轮询恢复
     ApplyWindowStyle();
     Paint();
-    ApplyPosition(); // 吸附落位立即呈现（自由位置=工作区钳制后的原地位移）
+    ApplyPosition(); // 吸附落位立即呈现
     if (adjust_cb_) adjust_cb_(true, cfg_);
     return true;
 }
@@ -819,7 +872,7 @@ bool Overlay::EndDrag() {
 void Overlay::OnCaptureLost() {
     if (!dragging_) return;
     dragging_ = false;
-    grabbable_ = false;
+    grabbable_ = arrange_mode_;
     ApplyWindowStyle();
     Paint();
 }

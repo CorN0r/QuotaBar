@@ -1,6 +1,6 @@
 // http.hpp — WinHTTP 异步 HTTPS 客户端。
-// 设计（§4/§9.2）：异步不阻塞 UI；单请求总生命周期 10s（内部定时器强制）；
-// 响应解压后 ≤64KiB；禁用自动重定向；证书校验保持开启；代理遵循系统配置。
+// 设计（§4/§9.2）：异步不阻塞 UI；单请求总生命周期 25s（内部定时器强制，适配海外代理冷连接）；
+// 响应解压后有大小上限（默认 64KiB）；禁用自动重定向；证书校验开启；代理遵循系统配置。
 // 2026-11-27 起支持 POST+JSON 体与自定义认证头名（Antigravity 本机 hub 的 Connect RPC）；
 // 回环地址（127.0.0.1）WinHTTP 天生不经代理——会话级指向假代理的对照实验已证实
 // （experiments/ag_probe/README.md），无需按请求覆盖代理。
@@ -21,6 +21,9 @@
 
 namespace qb {
 
+inline constexpr DWORD kHttpPhaseTimeoutMs = 15000;
+inline constexpr UINT kHttpTotalTimeoutMs = 25000;
+
 struct ProviderRequest {
     ProviderRequestSpec spec;
     std::string auth_header;   // 认证头值："Bearer <key>" / 裸 Key / CSRF 令牌（不得写入日志）
@@ -30,6 +33,8 @@ struct ProviderRequest {
     int64_t credential_revision = 0;
     // 额外请求头（Codex 的 ChatGPT-Account-Id 等）；值不得写入日志
     std::vector<std::pair<std::string, std::string>> extra_headers;
+    bool accept_gzip = false;   // 由 WinHTTP 协商并解压，默认仍只接收 identity
+    size_t max_body_bytes = 64 * 1024;
 };
 
 struct HttpResponse {
@@ -39,11 +44,13 @@ struct HttpResponse {
     int64_t credential_revision = 0;
     bool network_error = false;   // DNS/连接/TLS/超时/取消
     bool cancelled = false;
-    bool too_large = false;       // >64KiB
+    bool too_large = false;       // 超过请求正文上限
     DWORD error_code = 0;
     int http_status = 0;          // 0 = 无响应
     std::string retry_after;      // 原始头（秒或 HTTP-date）
-    std::string body;             // ≤64KiB
+    std::string etag;
+    std::string cache_control;
+    std::string body;
     int64_t elapsed_ms = 0;
 };
 
@@ -66,7 +73,7 @@ public:
 
 private:
     struct Impl;
-    Impl* impl_ = nullptr;
+    std::shared_ptr<Impl> impl_;
 };
 
 // error_code 带 0x80000000 标记位（SECURE_FAILURE 回调）时解码 TLS 校验失败原因；

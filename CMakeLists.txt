@@ -18,6 +18,7 @@ add_executable(QuotaBar WIN32
     src/storage.cpp
     src/state.cpp
     src/providers.cpp
+    src/aihot.cpp
     src/provider_icons.cpp
     src/http.cpp
     src/scheduler.cpp
@@ -28,7 +29,11 @@ add_executable(QuotaBar WIN32
     src/ui_layout.cpp
     src/quota_layout.cpp
     src/disp_layout.cpp
+    src/flyout_layout.cpp
+    src/flyout_wnd.cpp
+    src/inspector_drawer.cpp
     src/quota_page.cpp
+    src/reset_page.cpp
     src/display_page.cpp
     src/ui_draw.cpp
     src/detail_shell.cpp

@@ -278,22 +278,162 @@ void TaskbarSlot::Destroy() {
 }
 
 LRESULT CALLBACK TaskbarSlot::SlotProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    auto* self = (TaskbarSlot*)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (m == WM_NCDESTROY) {
         // 宿主销毁会连带销毁子窗:窗口句柄作废,合成对象交下次重建(退出除外)
-        auto* self = (TaskbarSlot*)GetWindowLongPtrW(h, GWLP_USERDATA);
         if (self && !self->exiting_ && self->wnd_ == h) {
             self->wnd_ = nullptr;
+            self->hover_ = false;
+            self->hover_tracked_ = false;
             self->ResetComposition();
         }
         return DefWindowProcW(h, m, w, l);
     }
     switch (m) {
         case WM_NCHITTEST:
-            return HTTRANSPARENT; // 纯展示:点击穿透(交任务栏自身处理)
+            return (self && (self->arrange_mode_ || self->cfg_.slot_interactive))
+                       ? HTCLIENT
+                       : HTTRANSPARENT;
+        case WM_SETCURSOR:
+            if (self && self->arrange_mode_) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                return TRUE;
+            }
+            if (self && self->cfg_.slot_interactive) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            return DefWindowProcW(h, m, w, l);
+        case WM_LBUTTONDOWN:
+            if (self && self->arrange_mode_) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                self->arrange_dragging_ = true;
+                self->drag_start_x_ = pt.x;
+                self->drag_start_offset_ = self->cfg_.slot_offset_x_dip;
+                SetCapture(h);
+                self->DrawSwapchainFrame();
+                return 0;
+            }
+            break;
+        case WM_MOUSEMOVE:
+            if (self && self->arrange_mode_ && self->arrange_dragging_) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                const int next_off = ComputeSlotDragOffsetDip(
+                    self->drag_start_offset_, pt.x - self->drag_start_x_, self->dpi_);
+                if (next_off != self->cfg_.slot_offset_x_dip) {
+                    self->cfg_.slot_offset_x_dip = next_off;
+                    self->content_dirty_ = true;
+                    self->RefreshGeometry();
+                    if (self->arrange_live_cb_) self->arrange_live_cb_(next_off);
+                }
+                return 0;
+            }
+            if (self && (self->arrange_mode_ || self->cfg_.slot_interactive)) {
+                if (!self->hover_) {
+                    self->hover_ = true;
+                    self->DrawSwapchainFrame();
+                }
+                if (!self->hover_tracked_) {
+                    TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, h, 0};
+                    if (TrackMouseEvent(&tme)) self->hover_tracked_ = true;
+                }
+                return 0;
+            }
+            break;
+        case WM_MOUSELEAVE:
+            if (self) {
+                self->hover_tracked_ = false;
+                if (self->hover_) {
+                    self->hover_ = false;
+                    self->DrawSwapchainFrame();
+                }
+                return 0;
+            }
+            break;
+        case WM_LBUTTONUP:
+            if (self && self->arrange_mode_) {
+                if (self->arrange_dragging_) {
+                    self->arrange_dragging_ = false;
+                    if (GetCapture() == h) ReleaseCapture();
+                    if (self->arrange_commit_cb_)
+                        self->arrange_commit_cb_(self->cfg_.slot_offset_x_dip);
+                    self->DrawSwapchainFrame();
+                }
+                return 0;
+            }
+            if (self && self->cfg_.slot_interactive && self->click_cb_) {
+                RECT rc{};
+                GetWindowRect(h, &rc);
+                self->click_cb_(false, rc);
+                return 0;
+            }
+            break;
+        case WM_CAPTURECHANGED:
+            if (self && self->arrange_dragging_) {
+                self->arrange_dragging_ = false;
+                self->DrawSwapchainFrame();
+            }
+            break;
+        case WM_LBUTTONDBLCLK:
+            if (self && self->arrange_mode_ && self->arrange_exit_cb_) {
+                self->arrange_exit_cb_();
+                return 0;
+            }
+            break;
+        case WM_RBUTTONUP:
+            if (self && self->arrange_mode_ && self->arrange_exit_cb_) {
+                self->arrange_exit_cb_();
+                return 0;
+            }
+            if (self && self->cfg_.slot_interactive && self->click_cb_) {
+                RECT rc{};
+                GetWindowRect(h, &rc);
+                self->click_cb_(true, rc);
+                return 0;
+            }
+            break;
         case WM_ERASEBKGND:
             return 1; // 内容全部经合成交换链呈现,窗口自身无绘制
         default:
-            return DefWindowProcW(h, m, w, l);
+            break;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+int ComputeSlotDragOffsetDip(int start_offset_dip, int delta_px, int dpi) {
+    if (dpi <= 0) dpi = 96;
+    const int delta_dip = (int)std::lround((double)delta_px * 96.0 / (double)dpi);
+    return std::min(std::max(start_offset_dip + delta_dip, -200), 200);
+}
+
+bool TaskbarSlot::ScreenRect(RECT& out) const {
+    if (!active_ || !visible_ || !wnd_ || !IsWindow(wnd_)) return false;
+    return GetWindowRect(wnd_, &out) != FALSE;
+}
+
+void TaskbarSlot::SetArrangeMode(bool on) {
+    if (arrange_mode_ == on) return;
+    arrange_mode_ = on;
+    if (!on && arrange_dragging_) {
+        arrange_dragging_ = false;
+        if (wnd_ && GetCapture() == wnd_) ReleaseCapture();
+    }
+    ApplyInteractivity();
+    if (visible_ && swapchain_) DrawSwapchainFrame();
+}
+
+void TaskbarSlot::ApplyInteractivity() {
+    if (!wnd_ || !IsWindow(wnd_)) return;
+    const bool interactive = arrange_mode_ || cfg_.slot_interactive;
+    LONG_PTR ex = GetWindowLongPtrW(wnd_, GWL_EXSTYLE);
+    LONG_PTR next = interactive ? (ex & ~WS_EX_TRANSPARENT) : (ex | WS_EX_TRANSPARENT);
+    if (next != ex) SetWindowLongPtrW(wnd_, GWL_EXSTYLE, next);
+    if (!interactive && hover_) {
+        hover_ = false;
+        hover_tracked_ = false;
+        content_dirty_ = true;
     }
 }
 
@@ -302,6 +442,7 @@ LRESULT CALLBACK TaskbarSlot::SlotProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 void TaskbarSlot::Update(const std::vector<EmbedRowItem>& items, const DisplayConfig& cfg) {
     items_ = items;
     cfg_ = cfg;
+    ApplyInteractivity();
     if (!active_) {
         active_ = true;
         ClearDegrade(); // 重新切入=新 episode,允许再次尝试
@@ -418,7 +559,8 @@ bool TaskbarSlot::EnsureWindow() {
     if (wnd_ && IsWindow(wnd_)) return true;
     // 窗口必须以顶层 WS_POPUP 创建、再 SetParent 挂进任务栏(本机验证的铁律,
     // 见文件头渲染路径结论;出生即子窗不合成)。WS_CHILD 由 SetParent 自动补上。
-    const DWORD ex = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY;
+    const DWORD ex = WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY |
+                     (cfg_.slot_interactive ? 0 : WS_EX_TRANSPARENT);
     wnd_ = CreateWindowExW(ex, kSlotClass, L"", WS_POPUP,
                            0, 0, 0, 0, nullptr, nullptr, inst_, nullptr);
     if (wnd_ && host_) SetParent(wnd_, host_);
@@ -818,6 +960,47 @@ bool TaskbarSlot::DrawSwapchainFrame() {
     rt->BeginDraw();
     rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE); // 亚克力上禁 ClearType
     rt->Clear(D2D1_COLOR_F{0.0f, 0.0f, 0.0f, 0.0f});               // 全透明底
+
+    // P2 原地拖动定位高亮边框 或 P1 悬停态轻胶囊高亮（静态期零绘制）
+    if (arrange_mode_ && last_w_ > 0 && last_h_ > 0) {
+        const float rad = 6.0f * dpi_ / 96.0f;
+        const float bw = std::max(1.5f, 1.5f * dpi_ / 96.0f);
+        D2D1_ROUNDED_RECT rr{D2D1_RECT_F{bw * 0.5f, bw * 0.5f, (float)last_w_ - bw * 0.5f,
+                                         (float)last_h_ - bw * 0.5f},
+                             rad, rad};
+        D2D1_COLOR_F fill_c = arrange_dragging_ ? D2D1_COLOR_F{0.08f, 0.16f, 0.28f, 0.28f}
+                                                : D2D1_COLOR_F{0.05f, 0.11f, 0.22f, 0.20f};
+        D2D1_COLOR_F stroke_c{0.38f, 0.65f, 0.98f, 0.95f};
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fbr, sbr;
+        if (SUCCEEDED(rt->CreateSolidColorBrush(fill_c, &fbr)))
+            rt->FillRoundedRectangle(rr, fbr.Get());
+        if (SUCCEEDED(rt->CreateSolidColorBrush(stroke_c, &sbr))) {
+            Microsoft::WRL::ComPtr<ID2D1StrokeStyle> dash;
+            const D2D1_STROKE_STYLE_PROPERTIES sp =
+                D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                                            D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, 10.0f,
+                                            D2D1_DASH_STYLE_DASH, 0.0f);
+            if (d2d_factory_ && SUCCEEDED(d2d_factory_->CreateStrokeStyle(sp, nullptr, 0, &dash)))
+                rt->DrawRoundedRectangle(rr, sbr.Get(), bw, dash.Get());
+            else
+                rt->DrawRoundedRectangle(rr, sbr.Get(), bw);
+        }
+    } else if (hover_ && cfg_.slot_interactive && last_w_ > 0 && last_h_ > 0) {
+        bool light_text = true;
+        if (!items_.empty()) {
+            const COLORREF nc = items_[0].name_color;
+            light_text = (GetRValue(nc) + GetGValue(nc) + GetBValue(nc)) > 380;
+        }
+        // Premultiplied alpha: RGB must be pre-multiplied by alpha
+        D2D1_COLOR_F pill = light_text ? D2D1_COLOR_F{0.10f, 0.10f, 0.10f, 0.10f}
+                                       : D2D1_COLOR_F{0.0f, 0.0f, 0.0f, 0.07f};
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> pbr;
+        if (SUCCEEDED(rt->CreateSolidColorBrush(pill, &pbr))) {
+            const float rad = 6.0f * dpi_ / 96.0f;
+            D2D1_ROUNDED_RECT rr{D2D1_RECT_F{0.0f, 0.0f, (float)last_w_, (float)last_h_}, rad, rad};
+            rt->FillRoundedRectangle(rr, pbr.Get());
+        }
+    }
 
     // 两行布局:第一行 agent 名称(名称色),第二行额度段(各段保色),列内左对齐
     const int seg_gap = kSegGapDip * dpi_ / 96;

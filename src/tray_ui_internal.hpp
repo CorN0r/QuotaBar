@@ -15,6 +15,7 @@
 #include "ui_layout.hpp"   // ui::HitW
 #include "quota_layout.hpp"
 #include "disp_layout.hpp"
+#include "inspector_drawer.hpp"
 
 namespace qb {
 
@@ -25,12 +26,11 @@ class TrayUi;
 constexpr int kRowH = 40;      // 标签+说明+控件 标准行高
 constexpr int kRowGap = 8;     // 行距
 constexpr int kSecGap = 16;    // 分区间距
-constexpr int kTitleDip = 44;  // 自定义标题栏高（stitch：h-11）
-constexpr int kNavWDip = 224;  // 侧栏宽（w-56）
+constexpr int kTitleDip = 48;  // P2：顶部整合胶囊分段导航标题栏（砍掉 224px 左侧栏）
 constexpr int kQuotaHeadDip = 52; // 额度页固定页头高（quota_layout after_head 同源）；
                                   // 滚动内容视口顶=content.top+此值（绘制/命中/EDIT 三处同规）
-constexpr int kWinWDip = 1000, kWinHDip = 780;
-constexpr int kWinMinWDip = 960, kWinMinHDip = 760;
+constexpr int kWinWDip = 880, kWinHDip = 680;
+constexpr int kWinMinWDip = 720, kWinMinHDip = 580;
 
 // 主窗口类名（tray_area 注册/创建，DetailProc 在 detail_shell）
 constexpr wchar_t kDetailClass[] = L"QuotaBarDetailWnd";
@@ -59,33 +59,47 @@ void HLinePx(HDC hdc, int x1, int x2, int y, COLORREF color);
 void Dot(HDC hdc, int cx, int cy, int d_dip, COLORREF color, int alpha = 255);
 inline RECT RC(int x, int y, int w, int h) { return RECT{x, y, x + w, y + h}; }
 void RowDown(int& y, int h, int gap = kRowGap); // 流式纵向布局（无返回值，y 原地累进）
-inline bool RailNav(int client_w) { return client_w < LS(kWinWDip); }
-inline int NavW(int client_w) { return RailNav(client_w) ? LS(56) : LS(kNavWDip); }
 
 // ---- 交互 id（g_hits 注册；导航/按钮/滑杆统一） ----
 enum {
     kWNone = 0,
     kWMin, kWMax, kWClose, kWRefresh,
-    kWNav0, kWNav1,
+    kWNav0, kWNav1, kWNav2,
     kWAddCard,        // 页头「添加卡片」按钮（展开/收起新建面板）
-    kWHiddenChip,     // 页头「已隐藏 (N)」chip（展开/收起隐藏卡片区）
     // 添加面板
     kWAddType0, kWAddType1, kWAddType2, kWAddType3, kWAddType4, // 连续,与 kAddTypes 同序
     kWAddCreate, kWAddCancel, kWAddKeyEye, kWAddKeyCopy, kWAddKeyClear,
-    // 额度卡片页脚/行内链接（动态注册；分发按「id>=kWLink0 且 id-kWLink0<g_links.size()」
-    // 判界，页面固定控件 id 必须落在 g_links 数量之外——账户卡片控件用 kWAccBase=2000
-    // 远偏移）
-    kWLink0,  // kWLink0+i：链接（打开控制台/说明页）
-    // 显示页
-    kWMode0, kWMode1, kWMode2, kWMode3,
+    // 零配置「环境雷达」冷启动引导控件（空态）
+    kWRadarCodex, kWRadarAg,
+    kWRadarType0, kWRadarType1, kWRadarType2, // Kimi / GLM / DeepSeek
+    kWRadarCreate, kWRadarKeyEye, kWRadarKeyClear,
+    // P2 右侧账户检查器抽屉（340 DIP）
+    kWInspClose,
+    kWInspScope0, kWInspScope1, kWInspScope2, // 钉任务栏 / 仅面板 / 已暂停
+    kWInspSpan0, kWInspSpan1, kWInspSpan2,    // 24h / 7天 / 30天
+    kWInspWin0, kWInspWin1, kWInspWin2, kWInspWin3,
+    kWInspKeyEye, kWInspKeyCopy, kWInspKeyClear,
+    kWInspTest, kWInspAlert, kWInspSave, kWInspDelete,
+    // 显示页（P2：实时任务栏沙箱 + 3 档密度预设 + 折叠高级微调 + 直操定位）
+    kWPreset0, kWPreset1, kWPreset2,          // 极简纯数 / 图标标准 / 圆环仪表
+    kWAdvToggle,                              // 折叠/展开「高级外观微调」
+    kWHudToggle,
+    kWMode0, kWMode1, kWMode2,                // 嵌入 / 浮条 / 圆环
     kWLayout2, kWLayout1, kWFontDec, kWFontInc,
     kWColor0, kWColor1, kWColor2,
     kWTheme0, kWTheme1, kWTheme2,
-    kWLowColor, kWBrandName, kWEmbIcons, kWEmbNames, kWEmbWindows,
-    kWEco, kWNotify, kWAutoStart, kWClearData,
-    kWDiscardCfg, kWSaveCfg, kWIntSlider,
-    // 显示页·位置微调区（嵌入偏移 / 浮条位置 / 吸附开关与吸附偏移）
-    kWPosZero, kWPosSlider, kWBarSnap, kWPosXSlider, kWPosYSlider, kWBarSnapXSlider,
+    kWLowColor, kWBrandName, kWEmbIcons, kWEmbNames, kWEmbWindows, kWSlotClick,
+    kWFreq0, kWFreq1, kWFreq2, kWFreq3,       // 刷新频率 4 档（1m/3m/5m/15m节能）
+    kWNotify, kWResetRem, kWResetTest, kWAihotResetRem,
+    kWResetTrig0, kWResetTrig1, kWResetTrig2, // 重置触发范围：全部重置 / 低额·耗尽 / 仅耗尽
+    kWResetMode0, kWResetMode1, kWResetMode2, // 重置弹窗方式：系统通知 / 独立弹窗 / 耗尽弹窗
+    kWThrPctDec, kWThrPctInc, kWThrCnyDec, kWThrCnyInc,
+    kWAutoStart, kWHotkey, kWClearData,
+    // 显示页·位置定位区（P2：原地直操拖动 + 重置 + 精细微调滑杆；砍掉 0..2000 抽象 X/Y 滑杆）
+    kWArrangeStart, kWArrangeReset,
+    kWPosZero, kWPosSlider, kWBarSnap, kWBarSnapXSlider,
+    // 额度卡片页脚/行内链接（放在 500 独立区间，杜绝与任何页面控件碰撞）
+    kWLink0 = 500,
 };
 
 // 账户卡片动态控件 id：kWAccBase + 账户序 * kAccStride + 子 id。
@@ -93,25 +107,16 @@ enum {
 constexpr int kWAccBase = 2000;
 constexpr int kAccMaxCount = 100;
 constexpr int kAccStride = 20;
-constexpr int kAccEnable = 0;   // 启用开关（查询+常驻条）
-constexpr int kAccEye = 1;      // 显隐开关（卡片是否显示）
-constexpr int kAccSettings = 2; // 展开/收起设置区
-constexpr int kAccSave = 3;     // 保存修改
-constexpr int kAccDelete = 4;   // 删除卡片
-constexpr int kAccKeyEye = 5;   // Key 明文切换
-constexpr int kAccKeyCopy = 6;  // Key 复制
-constexpr int kAccKeyClear = 7; // Key 清空
-constexpr int kAccHelp = 8;     // 获取说明（弹窗）
-constexpr int kAccCodexSync = 9;// 无 Key 类「重新读取」（codex 重读 auth.json / antigravity 重新发现 hub）
+constexpr int kAccScope = 0;    // 单一三态胶囊（钉任务栏 / 仅面板 / 暂停监控）
+constexpr int kAccSelect = 2;   // P2：点击卡片主体或「详情与设置 →」打开右侧检查器抽屉
 constexpr int kAccNote = 10;    // ⓘ 口径说明悬停命中区
-constexpr int kAccAlert = 11;   // 低额预警阈值（弹出选择菜单；比例窗口类卡片）
-constexpr int kAccUnhide = 12;  // 已隐藏区「显示」按钮（仅隐藏行使用，与卡片子 id 错开）
+constexpr int kAccResume = 12;  // 底部「已暂停」行「恢复」按钮
 constexpr int kAccDrag = 13;    // 卡片头部拖拽排序命中区（F3；按下拖离阈值 6px 起拖）
+constexpr int kAccPausedDel = 14; // 底部「已暂停」行「删除」按钮
 
-// 原生 EDIT 控件 id（输入路径保留系统控件）
-enum { kInterval = 1214, kKimiThr = 1215, kDsThr = 1216,
-       kEditAddAlias = 1301, kEditAddKey = 1302,
-       kEditAccAlias0 = 1400, kEditAccKey0 = 1500 }; // 账户序 i → +i（<100 个账户）
+// 原生 EDIT 控件 id（P2：卡片内联输入框已收归右侧检查器单例，整窗最多 4 枚 EDIT）
+enum { kEditAddAlias = 1301, kEditAddKey = 1302,
+       kEditInspAlias = 1400, kEditInspKey = 1500 };
 bool IsQuotaEditId(int id);
 
 // ---- 命中系统（滚动列表项只在视口内可点；chrome 恒可点） ----
@@ -172,26 +177,16 @@ struct EchoState {
     int64_t until = 0; // 单调钟到期时刻（NowMono 毫秒）
 };
 extern EchoState g_echo;
-// 保存键反馈态：点击「保存设置」后按钮短暂变形成「已保存」/「保存失败」
-struct SaveFbState {
-    int kind = 0; // 0=常态 1=已保存 2=保存失败
-    int64_t until = 0;
-};
-extern SaveFbState g_save_fb;
 constexpr int kTimerEcho = 3; // 详情窗回显定时器 id（该窗口此前无任何定时器占用）
 void UiEcho(HWND w, int kind, const wchar_t* text);    // 定义 ui_draw.cpp
-void UiSaveFeedback(HWND w, bool ok);                  // 定义 ui_draw.cpp
 void PaintEchoPill(HDC m, int client_w, int client_h); // 定义 detail_shell.cpp
-// 显示页脏草稿判定：草稿字段 + 输入框实时文本 vs 已提交配置（定义 display_page.cpp）。
-// 供页脚「未保存/放弃变更」态与切页/关窗确认共用。
-bool DisplayDraftDirty(HWND h, const AppConfig& base);
 
 struct QuotaUi {
     bool add_open = false;          // 「添加卡片」面板展开
     int add_type = 0;               // 0=Kimi 1=Codex 2=GLM 3=Deepseek 4=Antigravity（chips 序）
+    int radar_type = 0;             // 环境雷达页 API 平台选型：0=Kimi 1=GLM 2=DeepSeek
     bool add_mask = true;           // 面板 Key 输入掩码态
     std::wstring add_error;         // 面板内联错误
-    bool hidden_open = false;       // 已隐藏卡片区展开
     std::vector<std::string> expanded; // 展开设置区的账户 id
     std::vector<std::pair<std::string, bool>> mask; // 每账户 Key 掩码态
     int scroll = 0;                 // 卡片区滚动偏移（px，0=顶部）
@@ -217,6 +212,7 @@ struct QuotaUi {
 extern QuotaUi g_q;
 inline void ResetQuotaUiScroll() { g_q.scroll = 0; }
 extern int g_dscroll; // 显示设置页滚动偏移（ComputeDisp 钳制后统一应用）
+extern bool g_disp_adv_open; // 显示设置页「高级外观微调」折叠展开态（P2 默认折叠）
 
 // 最近一次布局与卡片数据（Paint 产出；点击处理/Relayout 按同坐标消费）
 extern ui::QuotaLayout g_qlayout;
@@ -264,15 +260,27 @@ void RefreshEditFonts();
 void ApplyEditFonts(HWND root);
 extern HFONT g_edit_mono;
 
-// 显示模式表（绘制与点击分发共用防漂移；定义在 display_page.cpp）。
-// 2026-09-21 模式合并：贴靠并入浮条吸附，4 项。
+// 显示形态表（常驻显示开启后 3 形态分段选择：任务栏内嵌 / 桌面浮条 / 圆环仪表；定义在 display_page.cpp）。
 struct ModeDef {
     DisplayMode mode;
     const wchar_t* t;
     const wchar_t* d;
     bool rec;
 };
-extern const ModeDef kModes[4];
+extern const ModeDef kHudModes[3];
+
+// 刷新频率 4 档预设（定义在 display_page.cpp）
+struct FreqPreset {
+    int sec;
+    bool power_save;
+    const wchar_t* label;
+};
+extern const FreqPreset kFreqPresets[4];
+int ActiveFreqPresetIdx(const QueryConfig& q);
+
+// 金额预警全局档位（定义在 display_page.cpp）
+extern const double kCnyPresets[7];
+int NearestCnyPresetIdx(double v);
 
 // 越屏改动（浮条 Ctrl+拖动落位/嵌入槽实时微调）后同步页面草稿快照，防止
 // 「保存设置」用进页旧快照把已落盘的位置拽回去。
@@ -288,6 +296,7 @@ const wchar_t* AddTypeKeyPlaceholder(int i);
 
 // ---- 页面绘制入口（定义在页面 TU） ----
 void PaintQuota(HDC m, App* app, const RECT& content, HWND h);
+void PaintResetMonitor(HDC m, App* app, const RECT& content);
 void PaintDisplay(HDC m, App* app, const RECT& content, HWND h);
 
 // ---- 布局入口（包装在页面 TU；纯计算在 quota_layout/disp_layout） ----

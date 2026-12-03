@@ -8,7 +8,7 @@ QuotaBar:Windows 11 x64 单进程额度常驻显示小工具（多账户卡片�
 
 ```bat
 build.bat                                    :: 主构建(需 VS2022 BuildTools 的 MSVC,无 CMake 也可)
-D:\Zcode\QuotaBar\build\QuotaBar.exe --selftest   :: 合成自测(343 项,不访问网络、不读写数据目录)
+D:\Zcode\QuotaBar\build\QuotaBar.exe --selftest   :: 合成自测(442 项,不访问网络、不读写数据目录)
 :: 结果:退出码 0=全过;结果追加写 build\selftest.txt(仅真实控制台才打印到屏幕)——文件是 APPEND 语义
 cmake -B build-cmake -G "Visual Studio 17 2022" -A x64   :: 备选构建
 ```
@@ -453,3 +453,36 @@ v1.3.0 发版后跟进的小修,不单独发版:
   四家远端用旧值/新值各做一次**无凭证**对照请求,结果逐家一致（都不按请求头版本区别对待）。
 - **用二进制字面量扫描验证"旧字符串已消失"不可靠**:链接器会合并字符串,且自测用例的名字/
   旧值断言本身就把 `QuotaBar/1.0.0` 带进 exe。要确认只能回到源码层面 grep。
+
+## 2026-12-03 12 月在途功能落地说明（343→442 项自测全绿）
+
+本条由后续会话通读代码后补记,不是作者当时的笔记。下列功能在 2026-11-28 → 12-02 陆续实现,
+分轮做了隔离构建 + 自测 + 冒烟（`build\aihot-{qa,reminder,confirm,popup-redesign}`）,但当时
+没有留下工程笔记,RELEASE-NOTES / README 也只写到 AIHOT 两条。2026-12-03 补齐了发行说明与
+README,并把全部在途改动提交。
+
+- **新增模块**（职责取自各文件头注释）:
+  - `flyout_layout` / `flyout_wnd`:「Quick Peek 快览浮层」——锚定在任务栏嵌入条 / 托盘上方
+    弹出的无边框浮窗;布局层零 HWND,selftest 直接覆盖。托盘左键、嵌入条左键、`Alt+Q` 热键
+    三路都是 Toggle;失焦 / Esc 收起;401 时在浮层里内联修 Key。
+  - `inspector_drawer`:右侧滑出式账户检查器（340 DIP）,取代卡片内联手风琴设置表单与卡内
+    常驻趋势带;趋势图直接读 `UsageHistory`（`DetailCard::spark/eta_text/has_trend` 仍在
+    计算但已无 UI 消费）。
+  - `aihot` + `reset_page`:AIHOT 平台重置订阅（Codex / Antigravity / Claude / Grok Bot,
+    `aihot.news` 公开接口,不带凭证）及其「重置监控」页。调度在 `Scheduler::RunAihotDue`:
+    首次打开该页或开启预告提醒后每 10 分钟一次;HTTP 566/567 是它的小时限额。
+  - `AccountScope`（config.hpp）:监控范围三态 Pinned / PanelOnly / Paused,取代「显隐 + 启停」
+    双控;落盘键 `hud_pinned`,`card_visible` 仅作往返兼容,运行时不再参与过滤。
+- **本文件里因此过时的条目**（原文未改,引用前先对照代码）:
+  - 架构表的模块清单没有上述模块;`http_client` 行写的「总期限 10s / ≤64 KiB / 不支持自动
+    解压」现为 15s 阶段 + 25s 总期限、按请求的 `max_body_bytes`、可选 gzip + ETag/304。
+  - 「托盘左键 toggle 语义」:左键现在是开关快览浮层,双击才打开主窗口（`CmdOpenQuota`）。
+  - 「账户卡片墙」「额度页动态 id 空间」里的启用 / 显隐双开关与「设置 ▾」展开区已删,设置与
+    趋势都在检查器里;`SetAccountEnabled` / `SetAccountVisible` / `CmdToggleDetail` 已无调用者。
+  - 「提醒体系(B)」的 `last_pct/last_reset` 单窗口启发式已被 `notify.cpp` 的逐窗口跟踪取代;
+    `reset_reminder` 不再受低额预警总开关控制。
+  - 「显示设置合并页」的分区与控件已随重做变化（现为 实时预览与密度预设 / 外观与主题 /
+    位置定位 / 刷新与提醒 / 启动与数据;位置改为原地拖动定位）。
+- **顺带发现、未处理**:`aihot.cpp` 的请求头显式写 `User-Agent: aihot-api/2.0.0`（不是
+  `HttpUserAgent()`）,与上面「User-Agent 修正」一条的方向相反,是否有意（接口按 UA 门控）
+  需作者确认;`taskbar_slot.hpp` / `tray_ui.hpp` 的文件头注释仍描述旧行为。

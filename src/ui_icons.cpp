@@ -83,6 +83,10 @@ void Icon(HDC hdc, int id, const RECT& box, COLORREF color, int alpha, float str
             A(3.5f, 8, 17, 8, 0, 360);
             Idot(12, 12, 2.6f);
             break;
+        case IcEyeOff:
+            A(3.5f, 8, 17, 8, 0, 360);
+            L(5, 19, 19, 5);
+            break;
         case IcCopy:
             RR(9, 9, 10.5f, 10.5f, 1.5f);
             L(15.5f, 5.5f, 6.5f, 5.5f); L(6.5f, 5.5f, 6.5f, 14.5f);
@@ -140,6 +144,55 @@ void Icon(HDC hdc, int id, const RECT& box, COLORREF color, int alpha, float str
         case IcCode:
             L(9, 8, 5, 12); L(5, 12, 9, 16);
             L(15, 8, 19, 12); L(19, 12, 15, 16);
+            break;
+        case IcGrip:
+            for (float gy : {7.5f, 12.0f, 16.5f}) {
+                Idot(9.2f, gy, 1.35f);
+                Idot(14.8f, gy, 1.35f);
+            }
+            break;
+        case IcPin:
+            L(8, 5.5f, 16, 5.5f);
+            L(9.5f, 5.5f, 9.5f, 11.5f);
+            L(14.5f, 5.5f, 14.5f, 11.5f);
+            L(6.5f, 11.5f, 17.5f, 11.5f);
+            L(12, 11.5f, 12, 19.5f);
+            break;
+        case IcPause:
+            L(9, 6.5f, 9, 17.5f);
+            L(15, 6.5f, 15, 17.5f);
+            break;
+        case IcExternal:
+            L(14, 5.5f, 18.5f, 5.5f);
+            L(18.5f, 5.5f, 18.5f, 10);
+            L(11, 13, 18.5f, 5.5f);
+            L(10.5f, 7, 6.5f, 7);
+            L(6.5f, 7, 6.5f, 17.5f);
+            L(6.5f, 17.5f, 17, 17.5f);
+            L(17, 17.5f, 17, 13.5f);
+            break;
+        case IcMove:
+            L(12, 4, 12, 20); L(4, 12, 20, 12);
+            L(9.5f, 6.5f, 12, 4); L(14.5f, 6.5f, 12, 4);
+            L(9.5f, 17.5f, 12, 20); L(14.5f, 17.5f, 12, 20);
+            L(6.5f, 9.5f, 4, 12); L(6.5f, 14.5f, 4, 12);
+            L(17.5f, 9.5f, 20, 12); L(17.5f, 14.5f, 20, 12);
+            break;
+        case IcBolt:
+            L(13.5f, 3.5f, 6.5f, 13.0f);
+            L(6.5f, 13.0f, 12.0f, 13.0f);
+            L(12.0f, 13.0f, 10.5f, 20.5f);
+            L(10.5f, 20.5f, 17.5f, 11.0f);
+            L(17.5f, 11.0f, 12.0f, 11.0f);
+            L(12.0f, 11.0f, 13.5f, 3.5f);
+            break;
+        case IcChevronR:
+            L(9.5f, 6.5f, 15.0f, 12.0f);
+            L(15.0f, 12.0f, 9.5f, 17.5f);
+            break;
+        case IcChevronD:
+            L(6.5f, 9.5f, 12.0f, 15.0f);
+            L(12.0f, 15.0f, 17.5f, 9.5f);
             break;
         default:
             break;

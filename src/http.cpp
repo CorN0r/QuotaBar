@@ -20,8 +20,13 @@ std::wstring HttpUserAgent() {
     return v.empty() ? std::wstring(L"QuotaBar/0.0.0") : L"QuotaBar/" + v;
 }
 
-// 响应正文上限（解压后）
-constexpr size_t kMaxBody = 64 * 1024;
+static std::string ReadHeader(HINTERNET request, DWORD query) {
+    wchar_t value[512]{};
+    DWORD size = sizeof(value);
+    if (!WinHttpQueryHeaders(request, query, WINHTTP_HEADER_NAME_BY_INDEX, value, &size,
+                             WINHTTP_NO_HEADER_INDEX)) return {};
+    return WideToUtf8(value);
+}
 
 // UI 消息体：携带事件与 ctx 的 shared_ptr（跨线程保活）
 struct HttpEventMsg {
@@ -35,7 +40,7 @@ struct HttpClient::Impl {
     UINT msg = 0;
     DoneFn on_done;
     HINTERNET session = nullptr;
-    bool dead = false;
+    std::atomic<bool> dead{false};
 
     std::atomic<int64_t> next_id{1};
     std::atomic<LONG> timer_seq{1000};
@@ -53,12 +58,15 @@ struct HttpClient::Impl {
         DWORD err = 0;
         int status = 0;
         std::string retry_after;
+        std::string etag;
+        std::string cache_control;
         std::string send_body;              // 请求体副本：异步发送期间必须存活
         std::string body;
+        size_t max_body_bytes = 0;          // 解压后的正文上限
         size_t read_offset = 0;            // 本次 ReadData 写入位置
         int64_t start_mono = 0;
         UINT_PTR timer = 0;
-        Impl* owner = nullptr;
+        std::shared_ptr<Impl> owner;
     };
 
     // raw 指针 → shared_ptr 映射（回调线程查找）；HANDLE_CLOSING 时移除
@@ -68,20 +76,19 @@ struct HttpClient::Impl {
     static void CALLBACK StatusCallback(HINTERNET, DWORD_PTR ctx_ptr, DWORD status,
                                         LPVOID info, DWORD info_len) {
         auto* raw = (Ctx*)ctx_ptr;
-        Impl* self = nullptr;
+        if (!raw) return;
+        const auto self = raw->owner;
         std::shared_ptr<Ctx> ctx;
         HWND wnd = nullptr;
         UINT msg = 0;
         {
-            // 有界工作：查表保活，其余投递到 UI 线程。
-            // wnd/msg 必须在锁内快照：锁外再读 self-> 是与 Shutdown→Finalize
-            // (delete impl_) 之间的竞态窗口
-            self = raw ? raw->owner : nullptr;
-            if (!self || self->dead) return;
+            // 最后一条回调解除请求上下文的保活。即使窗口已退出，仍清理表项。
             std::lock_guard<std::mutex> lk(self->mu);
             auto it = self->raw_map.find(raw);
             if (it == self->raw_map.end()) return; // 句柄已关闭
             ctx = it->second;
+            if (status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) self->raw_map.erase(it);
+            if (self->dead) return;
             wnd = self->wnd;
             msg = self->msg;
         }
@@ -91,8 +98,10 @@ struct HttpClient::Impl {
         if (status == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR && info) {
             WINHTTP_ASYNC_RESULT* res = (WINHTTP_ASYNC_RESULT*)info;
             m->value = res ? (DWORD_PTR)res->dwError : 0;
-        } else if (status == WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE && info && info_len >= 4) {
-            m->value = (DWORD_PTR) * (DWORD*)info;
+        } else if ((status == WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE ||
+                    status == WINHTTP_CALLBACK_STATUS_SECURE_FAILURE) && info &&
+                   info_len >= sizeof(DWORD)) {
+            m->value = *(const DWORD*)info;
         } else if (status == WINHTTP_CALLBACK_STATUS_READ_COMPLETE) {
             m->value = (DWORD_PTR)info_len;
         }
@@ -107,12 +116,15 @@ struct HttpClient::Impl {
             ctx->timer = 0;
         }
     }
-    void CloseHandles(Ctx* ctx) {
+    void CloseRequestHandle(Ctx* ctx) {
         if (ctx->request) {
             HINTERNET h = ctx->request;
             ctx->request = nullptr;
             WinHttpCloseHandle(h);
         }
+    }
+    void CloseHandles(Ctx* ctx) {
+        CloseRequestHandle(ctx);
         if (ctx->connect) {
             HINTERNET h = ctx->connect;
             ctx->connect = nullptr;
@@ -130,23 +142,20 @@ struct HttpClient::Impl {
         r.credential_revision = ctx->cred_rev;
         r.error_code = ctx->err;
         r.http_status = ctx->status;
-        r.retry_after = ctx->retry_after;
+        r.retry_after = std::move(ctx->retry_after);
+        r.etag = std::move(ctx->etag);
+        r.cache_control = std::move(ctx->cache_control);
         r.body = std::move(ctx->body);
         r.too_large = ctx->too_large;
         r.cancelled = ctx->cancelled;
         r.elapsed_ms = NowMono() - ctx->start_mono;
         r.network_error = network_error;
-        if (on_done) on_done(std::move(r));
-        // raw_map 移除发生在 HANDLE_CLOSING（保证回调仍可保活）
-    }
-    void DropRaw(Ctx* raw) {
-        std::lock_guard<std::mutex> lk(mu);
-        raw_map.erase(raw);
+        if (!dead && on_done) on_done(std::move(r));
     }
 };
 
 bool HttpClient::Init(HWND notify_wnd, UINT msg, DoneFn on_done) {
-    impl_ = new Impl();
+    impl_ = std::make_shared<Impl>();
     impl_->wnd = notify_wnd;
     impl_->msg = msg;
     impl_->on_done = std::move(on_done);
@@ -163,8 +172,9 @@ bool HttpClient::Init(HWND notify_wnd, UINT msg, DoneFn on_done) {
         Log::Write(LogLevel::Error, "http", "WinHttpOpen 失败");
         return false;
     }
-    // 阶段超时（总期限另由 10s 定时器强制）
-    WinHttpSetTimeouts(impl_->session, 8000, 8000, 8000, 8000);
+    // 阶段超时（总期限另由 kHttpTotalTimeoutMs 定时器强制）
+    WinHttpSetTimeouts(impl_->session, (int)kHttpPhaseTimeoutMs, (int)kHttpPhaseTimeoutMs,
+                       (int)kHttpPhaseTimeoutMs, (int)kHttpPhaseTimeoutMs);
     WinHttpSetStatusCallback(impl_->session, Impl::StatusCallback,
                              WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS |
                                  WINHTTP_CALLBACK_STATUS_SECURE_FAILURE |
@@ -183,17 +193,13 @@ void HttpClient::Shutdown() {
         for (auto& kv : impl_->raw_map) {
             if (kv.second->finished.load() == 0) {
                 kv.second->cancelled = true;
-                all.push_back(kv.second);
             }
+            all.push_back(kv.second);
         }
     }
     for (auto& c : all) {
-        if (c->request) WinHttpCloseHandle(c->request);
-    }
-    // 进程退出路径：不再等待 HANDLE_CLOSING 回调，直接清空（queued 消息由 Pump 安全处理）
-    {
-        std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->raw_map.clear();
+        impl_->ClearTimer(c.get());
+        impl_->CloseHandles(c.get());
     }
 }
 
@@ -209,8 +215,7 @@ void HttpClient::Finalize() {
         WinHttpCloseHandle(impl_->session);
         impl_->session = nullptr;
     }
-    delete impl_;
-    impl_ = nullptr;
+    impl_.reset();
 }
 
 int64_t HttpClient::Start(ProviderRequest&& req) {
@@ -233,6 +238,7 @@ int64_t HttpClient::Start(ProviderRequest&& req) {
     ctx->cred_rev = req.credential_revision;
     ctx->owner = impl_;
     ctx->start_mono = NowMono();
+    ctx->max_body_bytes = req.max_body_bytes;
 
     ctx->connect = WinHttpConnect(impl_->session, host, uc.nPort, 0);
     if (!ctx->connect) {
@@ -254,16 +260,35 @@ int64_t HttpClient::Start(ProviderRequest&& req) {
     // 禁用自动重定向：携带密钥的请求不跟随跨域（§9.2）
     DWORD disable = WINHTTP_DISABLE_REDIRECTS;
     WinHttpSetOption(ctx->request, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable));
-    WinHttpSetStatusCallback(ctx->request, Impl::StatusCallback,
-                             WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS |
-                                 WINHTTP_CALLBACK_STATUS_SECURE_FAILURE |
-                                 WINHTTP_CALLBACK_STATUS_REDIRECT, 0);
+    if (req.accept_gzip) {
+        DWORD decompress = WINHTTP_DECOMPRESSION_FLAG_GZIP;
+        if (!WinHttpSetOption(ctx->request, WINHTTP_OPTION_DECOMPRESSION, &decompress,
+                              sizeof(decompress))) {
+            Log::WriteF(LogLevel::Error, "http", "开启 gzip 解压失败 provider=%s",
+                        req.provider_id.c_str());
+            impl_->CloseHandles(ctx.get());
+            return 0;
+        }
+    }
+    const auto previous = WinHttpSetStatusCallback(
+        ctx->request, Impl::StatusCallback, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS |
+            WINHTTP_CALLBACK_FLAG_HANDLES | WINHTTP_CALLBACK_STATUS_SECURE_FAILURE |
+            WINHTTP_CALLBACK_STATUS_REDIRECT, 0);
+    DWORD_PTR context = reinterpret_cast<DWORD_PTR>(ctx.get());
+    if (previous == WINHTTP_INVALID_STATUS_CALLBACK ||
+        !WinHttpSetOption(ctx->request, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context))) {
+        Log::WriteF(LogLevel::Error, "http", "设置异步请求回调失败 provider=%s",
+                    req.provider_id.c_str());
+        impl_->CloseHandles(ctx.get());
+        return 0;
+    }
 
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         impl_->raw_map[ctx.get()] = ctx;
     }
-    std::wstring headers = L"Accept: application/json\r\nAccept-Encoding: identity\r\n";
+    std::wstring headers = L"Accept: application/json\r\n";
+    if (!req.accept_gzip) headers += L"Accept-Encoding: identity\r\n";
     // 认证头名随 provider（Authorization / x-codeium-csrf-token）；值为空则整个头不发
     if (!req.auth_header.empty()) {
         headers += Utf8ToWide(req.spec.auth_header ? req.spec.auth_header : "Authorization") +
@@ -280,24 +305,16 @@ int64_t HttpClient::Start(ProviderRequest&& req) {
                             has_body ? (LPVOID)ctx->send_body.data() : WINHTTP_NO_REQUEST_DATA,
                             has_body ? (DWORD)ctx->send_body.size() : 0,
                             has_body ? (DWORD)ctx->send_body.size() : 0,
-                            (DWORD_PTR)ctx.get())) {
-        DWORD gle = GetLastError();
+                            context)) {
         Log::WriteF(LogLevel::Error, "http", "发送失败 provider=%s", req.provider_id.c_str());
-        {
-            std::lock_guard<std::mutex> lk(impl_->mu);
-            impl_->raw_map.erase(ctx.get());
-        }
-        HINTERNET r = ctx->request; ctx->request = nullptr;
-        HINTERNET c = ctx->connect; ctx->connect = nullptr;
-        WinHttpCloseHandle(r);
-        WinHttpCloseHandle(c);
-        (void)gle;
+        ctx->finished = 1; // 启动失败由调用方处理，上下文仍等 HANDLE_CLOSING 后释放
+        impl_->CloseHandles(ctx.get());
         return 0;
     }
-    // 10s 总期限
+    // 总期限（海外代理冷连接如 chatgpt.com 常见 10~15s）
     UINT_PTR timer = (UINT_PTR)impl_->timer_seq++;
     ctx->timer = timer;
-    SetTimer(impl_->wnd, timer, 10000, nullptr);
+    SetTimer(impl_->wnd, timer, kHttpTotalTimeoutMs, nullptr);
     return ctx->id;
 }
 
@@ -312,7 +329,7 @@ void HttpClient::Cancel(int64_t request_id) {
     }
     if (!ctx || ctx->finished.load()) return;
     ctx->cancelled = true;
-    if (ctx->request) WinHttpCloseHandle(ctx->request); // → HANDLE_CLOSING → DropRaw + Finish
+    impl_->CloseRequestHandle(ctx.get()); // → HANDLE_CLOSING → Finish
 }
 
 size_t HttpClient::InFlightCount() const {
@@ -337,7 +354,7 @@ void HttpClient::OnTimer(UINT_PTR timer_id) {
     }
     if (ctx && ctx->finished.load() == 0) {
         ctx->cancelled = true;   // 超时 → 取消
-        if (ctx->request) WinHttpCloseHandle(ctx->request);
+        impl_->CloseRequestHandle(ctx.get());
     }
 }
 
@@ -349,8 +366,7 @@ void HttpClient::Pump(void* msg_ptr) {
     std::unique_ptr<HttpEventMsg> m((HttpEventMsg*)msg_ptr);
     auto ctx = std::static_pointer_cast<Impl::Ctx>(m->ctx);
     if (!ctx) return;
-    // 完成后仅接受 HANDLE_CLOSING（用于清理 raw_map）
-    if (ctx->finished.load() && m->event != WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) return;
+    if (ctx->finished.load()) return;
 
     DWORD event = m->event;
     switch (event) {
@@ -383,16 +399,15 @@ void HttpClient::Pump(void* msg_ptr) {
                         ctx->provider.c_str(), ctx->status,
                         has_cl ? "" : "?", has_cl ? (size_t)cl : 0,
                         has_ce ? WideToUtf8(ce).c_str() : "-");
-            wchar_t ra[64] = {};
-            DWORD rasize = sizeof(ra);
-            if (WinHttpQueryHeaders(ctx->request, WINHTTP_QUERY_RETRY_AFTER,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, ra, &rasize,
-                                    WINHTTP_NO_HEADER_INDEX)) {
-                ctx->retry_after = WideToUtf8(ra);
+            ctx->retry_after = ReadHeader(ctx->request, WINHTTP_QUERY_RETRY_AFTER);
+            ctx->etag = ReadHeader(ctx->request, WINHTTP_QUERY_ETAG);
+            ctx->cache_control = ReadHeader(ctx->request, WINHTTP_QUERY_CACHE_CONTROL);
+            if (ctx->status == 304) {
+                impl_->Finish(ctx, false);
+                break;
             }
             // 标准异步模式：HEADERS 后必须 QueryDataAvailable 一次以推动首个 DATA_AVAILABLE
-            DWORD avail = 0;
-            if (!WinHttpQueryDataAvailable(ctx->request, &avail)) {
+            if (!WinHttpQueryDataAvailable(ctx->request, nullptr)) {
                 ctx->err = GetLastError();
                 impl_->Finish(ctx, true);
             }
@@ -405,7 +420,7 @@ void HttpClient::Pump(void* msg_ptr) {
                 impl_->Finish(ctx, false); // 结束帧（仅此单点判流结束）
                 break;
             }
-            if (ctx->body.size() + avail > kMaxBody) {
+            if (avail > ctx->max_body_bytes - ctx->body.size()) {
                 ctx->too_large = true;
                 impl_->Finish(ctx, false);
                 break;
@@ -427,8 +442,7 @@ void HttpClient::Pump(void* msg_ptr) {
                 ctx->body.resize(ctx->read_offset + read); // 实际读取量修正
             }
             // 推动下一块：QueryDataAvailable（异步回调触发 DATA_AVAILABLE）→ 在事件中读
-            DWORD next = 0;
-            if (!WinHttpQueryDataAvailable(ctx->request, &next)) {
+            if (!WinHttpQueryDataAvailable(ctx->request, nullptr)) {
                 ctx->err = GetLastError();
                 impl_->Finish(ctx, true);
             }
@@ -446,19 +460,16 @@ void HttpClient::Pump(void* msg_ptr) {
             // lpvStatusInformation 指向 WINHTTP_CALLBACK_SECURE_FLAG_* 标志位 DWORD
             // （不是错误码本身）；置 0x80000000 标记位与 Win32 错误码区分，
             // SecureFailureText() 据此解码人类可读原因
-            const DWORD bits = m->value ? *(const DWORD*)(uintptr_t)m->value : 0;
+            const DWORD bits = (DWORD)m->value;
             ctx->err = bits ? (0x80000000u | bits) : (DWORD)ERROR_WINHTTP_SECURE_FAILURE;
             impl_->Finish(ctx, true);
             break;
         }
 
         case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
-            impl_->DropRaw(ctx.get());
-            if (ctx->finished.load() == 0) {
-                // 从未完成（Shutdown/超时取消）→ 以取消结束，调度器据此回退
-                ctx->cancelled = true;
-                impl_->Finish(ctx, true);
-            }
+            // 未完成即关闭（主动取消或超时）→ 通知调度器按失败退避
+            ctx->cancelled = true;
+            impl_->Finish(ctx, true);
             break;
 
         default:
