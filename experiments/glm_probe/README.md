@@ -32,4 +32,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File probe_usage.ps1 [-DryRun] [-
 powershell -NoProfile -ExecutionPolicy Bypass -File probe_usage.ps1 -OutFile "$env:TEMP\glm_response.json"
 ```
 
-导出的响应里含账户额度数字，不要提交进仓库。
+导出的响应里含账户额度数字。仓库里只保留 `glm_response.json` 这一份锁定样本，
+其余导出（尤其是带日期的排查文件）不要提交。
