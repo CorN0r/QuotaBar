@@ -2986,11 +2986,14 @@ void TestAihotResetFeed(T& t) {
     t.check(request.spec.url == "https://aihot.news/api/v1/codex-resets/recent" &&
                 request.accept_gzip && request.auth_header.empty() && request.account_id.empty(),
             "aihot: 公开 recent 接口启用 gzip，无账户凭证");
-    t.check(request.extra_headers.size() == 2 &&
+    bool ua_override = false; // 请求头不覆盖会话级 User-Agent（QuotaBar/<版本>）
+    for (const auto& kv : request.extra_headers) ua_override |= kv.first == "User-Agent";
+    t.check(request.extra_headers.size() == 1 &&
                 request.extra_headers.back() == std::pair<std::string, std::string>{
                     "If-None-Match", R"(W/"previous")"} &&
-                BuildAihotResetRequest(kAihotResetSources[1], "\"x\"\r\nX: y").extra_headers.size() == 1,
-            "aihot: 发送合法弱 ETag，忽略无效头值");
+                BuildAihotResetRequest(kAihotResetSources[1], "\"x\"\r\nX: y").extra_headers.empty() &&
+                !ua_override,
+            "aihot: 只追加合法弱 ETag，不覆盖 User-Agent，忽略无效头值");
 
     AihotResetFeed feed;
     HttpResponse response;

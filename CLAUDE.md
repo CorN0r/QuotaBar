@@ -483,9 +483,16 @@ README,并把全部在途改动提交。
     `reset_reminder` 不再受低额预警总开关控制。
   - 「显示设置合并页」的分区与控件已随重做变化（现为 实时预览与密度预设 / 外观与主题 /
     位置定位 / 刷新与提醒 / 启动与数据;位置改为原地拖动定位）。
-- **顺带发现、未处理**:`aihot.cpp` 的请求头显式写 `User-Agent: aihot-api/2.0.0`（不是
-  `HttpUserAgent()`）,与上面「User-Agent 修正」一条的方向相反,是否有意（接口按 UA 门控）
-  需作者确认;`taskbar_slot.hpp` / `tray_ui.hpp` 的文件头注释仍描述旧行为。
+- **顺带核实并处理**:`aihot.cpp` 原先在请求头里显式写 `User-Agent: aihot-api/2.0.0`,覆盖了
+  会话级的 `HttpUserAgent()`。2026-12-03 查明:这是把 AIHOT 给**智能体临时脚本**的约定
+  （`aihot.news/api/v1/agent`「要写程序做定时同步……User-Agent 用 aihot-api/2.0.0」）带进了产品
+  代码——它的 OpenAPI（`aihot.news/openapi-v1.json`）规定的是 "Keep the client's normal
+  User-Agent",全文没有 `aihot-api` 一串;接口也不按 UA 门控（QuotaBar/1.3.0、aihot-api/2.0.0、
+  curl、浏览器四种 UA 均 200 且字节数一致,只要求 `Accept-Encoding: gzip`）。已删,沿用
+  `QuotaBar/<版本>`,`TestAihotResetFeed` 断言 extra_headers 里不再有 User-Agent。
+  AIHOT 的限额（同 /agent 与 OpenAPI 所载）:同 IP 每分钟约 60 次、每小时 150 次（接口 + RSS +
+  文章合计,超出封 1 小时即 566/567）;QuotaBar 每源 10 分钟、最多 4 源 ≈ 24 次/小时,余量很大。
+  仍未处理:`taskbar_slot.hpp` / `tray_ui.hpp` 的文件头注释仍描述旧行为。
 
 ## 2026-12-03（二）GLM：HTTP 200 信封里的业务失败不再停机（442→455 项自测全绿）
 

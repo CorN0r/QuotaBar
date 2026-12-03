@@ -176,7 +176,9 @@ ProviderRequest BuildAihotResetRequest(const AihotResetSource& source, std::stri
     req.spec.url = std::string("https://aihot.news/api/v1/") + source.slug + "-resets/recent";
     req.accept_gzip = true;
     req.max_body_bytes = 256 * 1024; // /recent 包括原帖线程，展示层仅保留结构化事件
-    req.extra_headers.emplace_back("User-Agent", "aihot-api/2.0.0");
+    // 不另设 User-Agent：沿用会话级的 QuotaBar/<版本>（HttpUserAgent）。AIHOT 的 OpenAPI 规定
+    // "Keep the client's normal User-Agent"；aihot-api/2.0.0 是它给智能体临时脚本的约定，接口本身
+    // 不按 UA 门控（2026-12-03 用 4 种 UA 实测均 200、响应字节数一致）。
     if (IsEntityTag(etag)) req.extra_headers.emplace_back("If-None-Match", etag);
     return req;
 }
