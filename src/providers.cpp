@@ -294,6 +294,46 @@ void ApplyCounts(const JsonValue& obj, const std::string& stable_key, const std:
     out.push_back(std::move(w));
 }
 
+// ---- GLM 信封（monitor/quota/limit 把业务错误包在 HTTP 200 里）----
+// 服务端错误文案进日志/快照前的整形：控制字符换空格（日志按行落盘,不能让 msg 断行）、裁
+// 首尾空白、超长按 UTF-8 字符边界截断。文案由服务端生成,只用于展示与排障,不参与判定。
+std::string SanitizeServerText(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) out.push_back(c < 0x20 || c == 0x7f ? ' ' : (char)c);
+    out = Trim(out);
+    constexpr size_t kMaxBytes = 200;
+    if (out.size() > kMaxBytes) {
+        size_t n = kMaxBytes;
+        // 不在续字节中间截断：退到截点之后第一个起始字节
+        while (n > 0 && ((unsigned char)out[n] & 0xC0) == 0x80) --n;
+        out.resize(n);
+        out = Trim(out);
+    }
+    return out;
+}
+
+// 信封 code：数值,或数字串（官方模型 API 的错误体里 code 是字符串,一并接受）;读不出 → false
+bool GlmEnvelopeCode(const JsonValue& code, int64_t& out) {
+    if (code.IsNumber()) return code.AsInt(out);
+    if (!code.IsString()) return false;
+    const std::string& s = code.AsString();
+    if (s.empty() || s.size() > 12) return false;
+    for (char c : s)
+        if (c < '0' || c > '9') return false;
+    out = std::strtoll(s.c_str(), nullptr, 10);
+    return true;
+}
+
+// 鉴权族 code。官方错误码表（docs.bigmodel.cn/cn/faq/api-code，2026-11-23 版）把
+// 1000/1001/1003/1005 记为 HTTP 401;1002/1004 未见现行文档收录,按同族一并处理。
+// 401/403 是信封里直接给 HTTP 语义的写法。2026-12-03 真机实测（同一端点的对照请求）：
+// 伪造 Key → 1000「身份验证失败。」;不带 Authorization → 1001。其余 code（限流 1302/1305、
+// 内部错误等）一律按瞬态——判错的代价只是多退避重试几次;反过来把瞬态判成凭证问题会停机。
+bool IsGlmAuthCode(int64_t code) {
+    return code == 401 || code == 403 || (code >= 1000 && code <= 1009);
+}
+
 } // namespace
 
 ParseResult ParseKimiResponse(const std::string& body, int64_t now_utc, int64_t now_mono) {
@@ -514,18 +554,23 @@ ParseResult ParseGlmResponse(const std::string& body, int64_t now_utc, int64_t n
         r.protocol_error = true;
         return r;
     }
-    // 信封检查：success=false 或 code!=200 → 结构/服务状态不兼容
-    const JsonValue& success = root->Find("success");
-    if (success.IsBool() && !success.AsBool()) {
-        r.error = "服务端返回失败（success=false）";
-        r.protocol_error = true;
-        return r;
-    }
-    const JsonValue& code = root->Find("code");
+    // 信封检查：success=false 或 code≠200 是业务失败,不是结构问题——把错误包在 HTTP 200 里
+    // 是这个端点的约定。带出服务端的 code/msg 与失败性质（鉴权类/瞬态）,由调度器决定停机
+    // 还是退避重试。2026-12-02 真机事故：这里曾把一切信封失败判成 protocol_error,一次瞬态的
+    // success=false 让 GLM 停机 23 小时（同 Key 复现正常）,而日志只留正文前 8 字节,事后
+    // 查不出服务端到底说了什么。
     int64_t code_val = 200;
-    if (code.IsNumber() && code.AsInt(code_val) && code_val != 200) {
-        r.error = "服务端返回失败（code≠200）";
-        r.protocol_error = true;
+    const bool has_code = GlmEnvelopeCode(root->Find("code"), code_val);
+    const JsonValue& success = root->Find("success");
+    if ((success.IsBool() && !success.AsBool()) || (has_code && code_val != 200)) {
+        r.failure =
+            IsGlmAuthCode(code_val) ? ParseFailure::ServerAuth : ParseFailure::ServerTransient;
+        // 非数字 code（字符串标识）原样保留,便于对账
+        r.server_code =
+            has_code ? I64(code_val) : SanitizeServerText(root->Find("code").AsString());
+        r.server_msg = SanitizeServerText(root->Find("msg").AsString());
+        r.error = r.server_code.empty() ? "服务端返回失败"
+                                        : "服务端返回失败（code=" + r.server_code + "）";
         return r;
     }
     const JsonValue& data = root->Find("data");

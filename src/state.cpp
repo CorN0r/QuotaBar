@@ -52,6 +52,7 @@ const char* StatusName(FetchStatus s) {
         case FetchStatus::ProtocolError: return "protocol_error";
         case FetchStatus::RequestError: return "request_error";
         case FetchStatus::Paused: return "paused";
+        case FetchStatus::ServerError: return "server_error";
     }
     return "unknown";
 }
@@ -65,6 +66,7 @@ FetchStatus StatusFrom(const std::string& s) {
     if (s == "protocol_error") return FetchStatus::ProtocolError;
     if (s == "request_error") return FetchStatus::RequestError;
     if (s == "paused") return FetchStatus::Paused;
+    if (s == "server_error") return FetchStatus::ServerError;
     return FetchStatus::RequestError;
 }
 
@@ -684,6 +686,7 @@ const char* FetchStatusText(FetchStatus s) {
         case FetchStatus::Fetching: return "查询中";
         case FetchStatus::Ok: return "正常";
         case FetchStatus::Offline: return "网络异常";
+        case FetchStatus::ServerError: return "服务端异常";
         case FetchStatus::AuthError: return "凭证失效/权限不足";
         case FetchStatus::QueryRateLimited: return "查询受限";
         case FetchStatus::ProtocolError: return "接口不支持或已变化";
@@ -1067,6 +1070,7 @@ std::vector<DetailCard> BuildDetailCards(const std::vector<AccountView>& account
             case FetchStatus::Ok: return DetailTone::Ok;
             case FetchStatus::Fetching: return DetailTone::Info;
             case FetchStatus::Offline:
+            case FetchStatus::ServerError:
             case FetchStatus::QueryRateLimited: return DetailTone::Warn;
             case FetchStatus::AuthError:
             case FetchStatus::ProtocolError:

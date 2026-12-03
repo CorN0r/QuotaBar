@@ -32,6 +32,9 @@ enum class FetchStatus {
     ProtocolError,     // 404/410/结构不兼容：暂停自动查询
     RequestError,      // 其他 4xx
     Paused,            // 用户暂停查询
+    // 服务端错误（HTTP 5xx，或 200 信封里的业务失败）：瞬态，退避重试（可能有旧值）。
+    // 与 Offline 分开：网络故障才说「网络异常」。追加在末尾（状态按名落盘，不依赖枚举值）
+    ServerError,
 };
 
 struct QuotaWindow {

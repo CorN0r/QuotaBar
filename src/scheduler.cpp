@@ -19,6 +19,24 @@ int64_t BackoffSeconds(int consecutive_failures) {
     return kTable[idx];
 }
 
+// 信封业务失败的服务端明细："code=1000 身份验证失败。"（无 code 只留文案,无文案只留 code）。
+// 解析器已去控制字符并限长;密钥非空时再抹一遍——网关理论上可能把收到的凭证回显进 msg,
+// 而这段文字会进日志和快照（error_text 随 cache.json 落盘）。
+std::string EnvelopeFailureDetail(const ParseResult& pr, const std::string& secret) {
+    std::string msg = pr.server_msg;
+    if (secret.size() >= 8) {
+        for (size_t pos = 0; (pos = msg.find(secret, pos)) != std::string::npos; pos += 3) {
+            msg.replace(pos, secret.size(), "***");
+        }
+    }
+    std::string out = pr.server_code.empty() ? std::string() : "code=" + pr.server_code;
+    if (!msg.empty()) {
+        if (!out.empty()) out.push_back(' ');
+        out += msg;
+    }
+    return out;
+}
+
 int64_t ComputeNextPollDelaySec(const ProviderSnapshot& snap, int64_t now_utc,
                                 int64_t normal_interval_sec, ResetPollState& state) {
     if (normal_interval_sec < 15) normal_interval_sec = 15;
@@ -445,13 +463,28 @@ void Scheduler::OnResponse(HttpResponse&& r) {
     }
 
     snap->http_status = r.http_status;
-    switch (r.http_status) {
+    // 解析器与契约版本查分派表（provider_id 路由）；未知 id → pr 保持默认
+    // （ok=false、无失败性质）走下方 case 200 的 ProtocolError 停机，与旧 if-chain 未命中分支同语义
+    const ProviderOps* ops = ProviderOpsById(r.provider_id);
+    ParseResult pr;
+    if (r.http_status == 200 && ops) pr = ops->parse(r.body, now_utc, now);
+    // 信封业务失败（HTTP 200 + success=false：服务端把错误包在 200 里）按性质折算成等价的
+    // HTTP 状态,复用下方既有的停机/退避分支——鉴权类 ≡ 401（停机,等用户改 Key）,其余
+    // （限流/内部错误等）≡ 5xx（瞬态,退避重试）。2026-12-02 真机事故：GLM 一次 success=false
+    // 落进「结构不兼容 → 停机」,同 Key 复现正常,卡片却停摆 23 小时直到人工刷新。
+    bool envelope = false; // 失败来自 200 信封：文案与日志带服务端给的 code、msg
+    int status = r.http_status;
+    if (status == 200 && !pr.ok && pr.failure != ParseFailure::None) {
+        envelope = true;
+        status = pr.failure == ParseFailure::ServerAuth ? 401 : 503;
+    }
+    const std::string detail =
+        envelope ? EnvelopeFailureDetail(pr, host_->GetKey(*acc)) : std::string();
+    auto with_detail = [&](const char* base) {
+        return detail.empty() ? std::string(base) : std::string(base) + "（" + detail + "）";
+    };
+    switch (status) {
         case 200: {
-            // 解析器与契约版本查分派表（provider_id 路由）；未知 id → pr 保持默认
-            // （ok=false）走下方 ProtocolError 停机，与旧 if-chain 未命中分支同语义
-            const ProviderOps* ops = ProviderOpsById(r.provider_id);
-            ParseResult pr;
-            if (ops) pr = ops->parse(r.body, now_utc, now);
             if (!pr.ok) {
                 s.consecutive_failures = 0;
                 snap->status = FetchStatus::ProtocolError;
@@ -506,8 +539,13 @@ void Scheduler::OnResponse(HttpResponse&& r) {
             s.stopped = !local_hub; // 停止该账户自动重试，等待用户修改设置
             s.consecutive_failures = 0;
             snap->status = FetchStatus::AuthError;
+            // 信封里的鉴权失败带上服务端原因（「身份验证失败」/「Token 已过期」等）
             snap->error_text = local_hub ? "连接已失效（Antigravity 刚重启），稍后自动重连"
-                                         : "凭证无效或权限不足";
+                                         : with_detail("凭证无效或权限不足");
+            if (envelope) {
+                Log::WriteF(LogLevel::Warn, "fetch", "%s 服务端拒绝凭证 %s",
+                            acc->id.c_str(), detail.c_str());
+            }
             break;
         case 429: {
             snap->status = FetchStatus::QueryRateLimited;
@@ -545,18 +583,26 @@ void Scheduler::OnResponse(HttpResponse&& r) {
             snap->error_text = "接口不支持或已变化";
             break;
         default:
-            if (r.http_status >= 500) {
+            if (status >= 500) {
                 s.consecutive_failures = local_hub ? 0 : s.consecutive_failures + 1;
-                snap->status = FetchStatus::Offline;
+                // 远端服务端错误单列为 ServerError（状态章「服务端异常」,不说「网络异常」）;
+                // hub 的 5xx 是本机服务未就绪,仍按离线口径,文案另行说明
+                snap->status = local_hub ? FetchStatus::Offline : FetchStatus::ServerError;
                 // hub 冷启动/未登录时也会回 5xx（社区报告,未真机复现）:只描述现象,不断言原因
                 snap->error_text = local_hub ? "Antigravity hub 暂不可用（启动中或未登录）"
-                                             : "服务端错误";
+                                             : with_detail("服务端错误");
                 int64_t delay = BackoffSeconds(s.consecutive_failures);
                 delay += JitterSeconds(delay, 10);
                 if (local_hub) delay = hub_delay();
                 if (!cfg.query.pause) ScheduleProvider(s, now + delay * kMs);
-                Log::WriteF(LogLevel::Warn, "fetch", "%s 5xx=%d 退避=%llds",
-                            acc->id.c_str(), r.http_status, (long long)delay);
+                if (envelope) {
+                    // 2026-12-02 的教训：失败日志只留正文前 8 字节,事后无从判断服务端说了什么
+                    Log::WriteF(LogLevel::Warn, "fetch", "%s 服务端业务失败 %s 退避=%llds",
+                                acc->id.c_str(), detail.c_str(), (long long)delay);
+                } else {
+                    Log::WriteF(LogLevel::Warn, "fetch", "%s 5xx=%d 退避=%llds",
+                                acc->id.c_str(), r.http_status, (long long)delay);
+                }
                 RescheduleTimer();
                 host_->OnSnapshotsChanged(false);
                 return;

@@ -49,6 +49,11 @@ struct ISchedulerHost {
 // 纯函数（selftest 复用）：连续失败次数 → 退避秒数（不含抖动）
 int64_t BackoffSeconds(int consecutive_failures);
 
+// 信封业务失败（HTTP 200 + success=false）的服务端明细："code=1000 身份验证失败。"。
+// secret 非空时把其在文案中的出现抹成 ***（该文本会进日志与快照）。纯函数,selftest 覆盖。
+struct ParseResult;
+std::string EnvelopeFailureDetail(const ParseResult& pr, const std::string& secret);
+
 // 重置边界补查状态（逐账户）：当已消耗窗口即将重置（reset_at_utc 在下一轮普通周期之前）
 // 时提前在重置后数秒补查；若已过重置时刻但仍耗尽(0%)，允许有限次短重查兜底服务端时钟漂移。
 struct ResetPollState {

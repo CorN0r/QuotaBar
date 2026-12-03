@@ -333,10 +333,52 @@ void TestGlmParse(T& t) {
                 odd.completeness == std::string("partial"),
             "glm: 未知 unit/number → 未知周期 + partial");
 
-    // 信封失败/缺 limits/全窗口越界 → protocol_error
+    // 信封失败不是结构问题：带出服务端的 code/msg,并按 code 分性质（鉴权类/瞬态）
     auto bad = ParseGlmResponse(R"({"code":401,"msg":"unauthorized","success":false,"data":{}})",
                                 now, NowMono());
-    t.check(!bad.ok && bad.protocol_error, "glm: success=false → 结构不兼容");
+    t.check(!bad.ok && !bad.protocol_error && bad.failure == ParseFailure::ServerAuth &&
+                bad.server_code == "401" && bad.server_msg == "unauthorized",
+            "glm: 信封 code 401 → 鉴权失败（非结构不兼容）,带出 code/msg");
+    // 2026-12-03 真机实测（同端点对照请求）：伪造 Key → 1000;不带 Authorization → 1001
+    auto badkey = ParseGlmResponse(R"({"code":1000,"msg":"身份验证失败。","success":false})",
+                                   now, NowMono());
+    auto noauth = ParseGlmResponse(
+        R"({"code":1001,"msg":"Header中未收到Authorization参数，无法进行身份验证。","success":false})",
+        now, NowMono());
+    t.check(!badkey.ok && badkey.failure == ParseFailure::ServerAuth &&
+                badkey.server_code == "1000" && badkey.server_msg == "身份验证失败。" &&
+                noauth.failure == ParseFailure::ServerAuth && noauth.server_code == "1001",
+            "glm: 真机 1000（伪造 Key）/ 1001（缺 Authorization）→ 鉴权失败");
+    // 其余 code（限流/内部错误/未知码）→ 瞬态：调度器退避重试而非停机
+    auto busy = ParseGlmResponse(
+        R"({"code":1302,"msg":"您的账户已达到速率限制，请您控制请求频率","success":false})",
+        now, NowMono());
+    auto unknown = ParseGlmResponse(R"({"code":987654,"success":false})", now, NowMono());
+    auto noflag = ParseGlmResponse(R"({"code":500,"msg":"内部错误"})", now, NowMono());
+    t.check(!busy.ok && !busy.protocol_error && busy.failure == ParseFailure::ServerTransient &&
+                busy.server_code == "1302" &&
+                busy.server_msg.find("速率限制") != std::string::npos && !unknown.ok &&
+                unknown.failure == ParseFailure::ServerTransient && unknown.server_msg.empty() &&
+                noflag.failure == ParseFailure::ServerTransient && noflag.server_code == "500",
+            "glm: 非鉴权 code（含未知码 / 缺 success 字段）→ 瞬态失败");
+    // code 为数字串（官方模型 API 错误体的形态）同样按数值分性质
+    auto strcode = ParseGlmResponse(
+        R"({"code":"1003","msg":"Authentication Token 已过期，请重新生成/获取","success":false})",
+        now, NowMono());
+    t.check(strcode.failure == ParseFailure::ServerAuth && strcode.server_code == "1003",
+            "glm: 数字串 code 按数值分性质");
+    // 服务端文案整形：控制字符换空格（日志按行落盘）,超长按 UTF-8 边界截断
+    std::string repeat;
+    for (int i = 0; i < 120; ++i) repeat += "错"; // 360 字节
+    auto dirty = ParseGlmResponse(
+        "{\"code\":1305,\"msg\":\"a\\nb\\t" + repeat + "\",\"success\":false}", now, NowMono());
+    t.check(dirty.failure == ParseFailure::ServerTransient &&
+                dirty.server_msg.starts_with("a b ") &&
+                dirty.server_msg.find_first_of("\r\n\t") == std::string::npos &&
+                dirty.server_msg.size() <= 200 &&
+                WideToUtf8(Utf8ToWide(dirty.server_msg)) == dirty.server_msg,
+            "glm: 服务端文案去控制字符、超长按 UTF-8 边界截断");
+    // 成功信封但缺 limits / 全窗口越界 → 仍是结构不兼容（protocol_error）
     auto nolimits = ParseGlmResponse(R"({"code":200,"success":true,"data":{}})", now, NowMono());
     t.check(!nolimits.ok && nolimits.protocol_error, "glm: 缺 limits → 结构不兼容");
     auto oob = ParseGlmResponse(
@@ -1717,12 +1759,13 @@ void TestSchedulerBasics(T& t) {
     struct FakeHost : ISchedulerHost {
         AppConfig cfg;
         ProviderSnapshot snap;
+        std::string snap_id = "kimi"; // FindSnap 只认这一个账户（其余账户不存在）
         bool changed = false;
         AppConfig& Cfg() override { return cfg; }
         size_t AccountCount() override { return cfg.accounts.size(); }
         const AccountConfig& AccountAt(size_t i) override { return cfg.accounts[i]; }
         ProviderSnapshot* FindSnap(const std::string& id) override {
-            return id == "kimi" ? &snap : nullptr;
+            return id == snap_id ? &snap : nullptr;
         }
         std::string GetKey(const AccountConfig&) override { return "test-key"; }
         std::string GetAccountId(const AccountConfig&) override { return {}; }
@@ -1796,6 +1839,116 @@ void TestSchedulerBasics(T& t) {
     s.OnResponse(std::move(ghost));
     t.check(host.snap.account_id == "kimi" && host.snap.status == FetchStatus::Unconfigured,
             "sched: 账户已删 → 迟到响应丢弃");
+
+    // HTTP 200 信封里的业务失败（GLM 监控端点把错误包在 200 里）按性质分流：鉴权类 ≡ 401
+    // （停机,等改 Key）,其余 ≡ 5xx（退避重试,旧值保留）。2026-12-02 真机事故：一次瞬态的
+    // success=false 被当成结构不兼容停机,卡片停摆 23 小时,而同 Key 复现完全正常。
+    FakeHost gh;
+    AccountConfig glm_acc;
+    glm_acc.id = "glm";
+    glm_acc.type = AccountType::Glm;
+    glm_acc.cred_rev = 1;
+    gh.snap_id = "glm";
+    gh.cfg.query.interval_sec = 1200; // 正常周期与退避档位（300/600s）在数值上区分开
+    gh.cfg.accounts.push_back(glm_acc);
+    ProviderSnapshot glm_ok = MakeGlmTestSnapshot(NowUnix());
+    glm_ok.account_id = "glm";
+    glm_ok.credential_revision = 1;
+    auto glm_reply = [](Scheduler& sch, const char* body) {
+        HttpResponse r;
+        r.provider_id = kProviderGlm;
+        r.account_id = "glm";
+        r.credential_revision = 1;
+        r.http_status = 200;
+        r.body = body;
+        sch.OnResponse(std::move(r));
+    };
+    // 干净的调度表：同步过账户、但没有任何预排的查询（暂停态下同步,再恢复）
+    auto fresh_sched = [&](Scheduler& sch) {
+        gh.cfg.query.pause = true;
+        sch.OnSettingsChanged();
+        gh.cfg.query.pause = false;
+        gh.snap = glm_ok;
+    };
+    auto in_backoff = [](Scheduler& sch, int64_t base_sec) {
+        const int64_t ms = sch.NextDeadlineMs();
+        return ms >= base_sec * 1000 && ms <= base_sec * 1100; // 退避档位 + 0–10% 抖动
+    };
+    // 瞬态：ServerError + 退避重排（不停机）,上次成功的窗口保留,文案带服务端明细
+    Scheduler gs;
+    gs.Init(&gh, nullptr, nullptr);
+    fresh_sched(gs);
+    glm_reply(gs,
+              R"({"code":1302,"msg":"您的账户已达到速率限制，请您控制请求频率","success":false})");
+    t.check(gh.snap.status == FetchStatus::ServerError && gh.snap.http_status == 200 &&
+                in_backoff(gs, 300) && gh.snap.windows.size() == glm_ok.windows.size() &&
+                gh.snap.error_text ==
+                    "服务端错误（code=1302 您的账户已达到速率限制，请您控制请求频率）",
+            "sched: 200 信封瞬态失败 → 服务端异常 + 退避重试（不停机）,旧窗口保留");
+    // 连续失败按 5/10/20/30 分钟递增;服务端文案若回显了密钥,进快照前抹除
+    glm_reply(gs, R"({"code":1305,"msg":"bad token test-key, retry later","success":false})");
+    t.check(gh.snap.status == FetchStatus::ServerError && in_backoff(gs, 600) &&
+                gh.snap.error_text.find("test-key") == std::string::npos &&
+                gh.snap.error_text.find("***") != std::string::npos,
+            "sched: 信封瞬态失败连续退避递增,文案中的密钥被抹除");
+    // 恢复：成功响应照常发布快照并回到正常周期
+    glm_reply(gs, GlmBodyReal().c_str());
+    t.check(gh.snap.status == FetchStatus::Ok && gh.snap.windows.size() == 2 &&
+                gs.NextDeadlineMs() > 1100000,
+            "sched: 信封瞬态失败后成功 → 快照恢复,回到正常刷新间隔");
+    // 鉴权类：AuthError + 停机（不排重试）——与 HTTP 401 同语义
+    Scheduler ga;
+    ga.Init(&gh, nullptr, nullptr);
+    fresh_sched(ga);
+    glm_reply(ga, R"({"code":1000,"msg":"身份验证失败。","success":false})");
+    t.check(gh.snap.status == FetchStatus::AuthError && ga.NextDeadlineMs() == -1 &&
+                gh.snap.error_text == "凭证无效或权限不足（code=1000 身份验证失败。）",
+            "sched: 200 信封鉴权失败 → AuthError + 停机（等改 Key）");
+    // 成功信封但结构不兼容：仍然停机（行为不变）
+    Scheduler gt;
+    gt.Init(&gh, nullptr, nullptr);
+    fresh_sched(gt);
+    glm_reply(gt, R"({"code":200,"success":true,"data":{}})");
+    t.check(gh.snap.status == FetchStatus::ProtocolError && gt.NextDeadlineMs() == -1,
+            "sched: 结构不兼容 → ProtocolError + 停机（行为不变）");
+    // 真正的 HTTP 5xx 同样归「服务端异常」（文案不带信封明细）
+    Scheduler g5;
+    g5.Init(&gh, nullptr, nullptr);
+    fresh_sched(g5);
+    HttpResponse r503;
+    r503.provider_id = kProviderGlm;
+    r503.account_id = "glm";
+    r503.credential_revision = 1;
+    r503.http_status = 503;
+    g5.OnResponse(std::move(r503));
+    t.check(gh.snap.status == FetchStatus::ServerError && in_backoff(g5, 300) &&
+                gh.snap.error_text == "服务端错误",
+            "sched: HTTP 5xx → 服务端异常 + 退避重试");
+
+    // 「服务端异常」按名落盘可往返;卡片状态章不说「网络异常」,备注显示原因
+    ProviderSnapshot se = glm_ok;
+    se.status = FetchStatus::ServerError;
+    se.error_text = "服务端错误（code=1302 略）";
+    ProviderSnapshot se_back;
+    t.check(SnapshotJson::Parse(SnapshotJson::Dump(se), se_back) &&
+                se_back.status == FetchStatus::ServerError &&
+                std::string(FetchStatusText(FetchStatus::ServerError)) == "服务端异常",
+            "sched: 服务端异常状态可按名落盘往返,状态文案为「服务端异常」");
+    std::vector<DetailCard> se_cards = BuildDetailCards({{&glm_acc, &se}}, NowUnix(), 300);
+    t.check(se_cards.size() == 1 && se_cards[0].status_text == L"服务端异常" &&
+                se_cards[0].status_tone == DetailTone::Warn &&
+                se_cards[0].note == Utf8ToWide(se.error_text) && se_cards[0].rows.size() >= 2,
+            "sched: 服务端异常的卡片状态章为「服务端异常」（琥珀）,保留旧数值行");
+
+    // 信封明细：拼 code 与文案;按给定密钥抹除,无密钥则原样
+    ParseResult pr;
+    pr.failure = ParseFailure::ServerTransient;
+    pr.server_code = "1302";
+    pr.server_msg = "token test-key rejected";
+    t.check(EnvelopeFailureDetail(pr, "test-key") == "code=1302 token *** rejected" &&
+                EnvelopeFailureDetail(pr, "") == "code=1302 token test-key rejected" &&
+                EnvelopeFailureDetail(ParseResult{}, "test-key").empty(),
+            "sched: 信封明细拼接 code 与文案,按给定密钥抹除");
 }
 
 // ---------- 任务栏内嵌槽纯逻辑（display.mode=Embed；不建窗口） ----------

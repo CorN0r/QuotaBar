@@ -8,7 +8,7 @@ QuotaBar:Windows 11 x64 单进程额度常驻显示小工具（多账户卡片�
 
 ```bat
 build.bat                                    :: 主构建(需 VS2022 BuildTools 的 MSVC,无 CMake 也可)
-D:\Zcode\QuotaBar\build\QuotaBar.exe --selftest   :: 合成自测(442 项,不访问网络、不读写数据目录)
+D:\Zcode\QuotaBar\build\QuotaBar.exe --selftest   :: 合成自测(455 项,不访问网络、不读写数据目录)
 :: 结果:退出码 0=全过;结果追加写 build\selftest.txt(仅真实控制台才打印到屏幕)——文件是 APPEND 语义
 cmake -B build-cmake -G "Visual Studio 17 2022" -A x64   :: 备选构建
 ```
@@ -486,3 +486,31 @@ README,并把全部在途改动提交。
 - **顺带发现、未处理**:`aihot.cpp` 的请求头显式写 `User-Agent: aihot-api/2.0.0`（不是
   `HttpUserAgent()`）,与上面「User-Agent 修正」一条的方向相反,是否有意（接口按 UA 门控）
   需作者确认;`taskbar_slot.hpp` / `tray_ui.hpp` 的文件头注释仍描述旧行为。
+
+## 2026-12-03（二）GLM：HTTP 200 信封里的业务失败不再停机（442→455 项自测全绿）
+
+- **事故**:2026-12-02 16:55,GLM 监控端点在 HTTP 200 里回了一个 69 字节的 `success:false`
+  错误包。`ParseGlmResponse` 把一切信封失败判为 `protocol_error`,调度器据此 `stopped=true`,
+  该卡片从此不再自动查询,直到次日人工刷新——停摆 23 小时。同 Key 复现完全正常,此前 759 次
+  请求里只出现过这一次。
+- **根因**:把「服务端业务失败」和「响应结构不兼容」混成一类。前者该退避重试,后者才该停机
+  等人。日志又只留正文前 8 字节（错误包与成功包同为 `{"code":` 开头）,事后查不出服务端
+  到底返回了什么。
+- **修法**:解析器带出 `ParseResult::failure`（`ServerAuth` / `ServerTransient`）与
+  `server_code` / `server_msg`;调度器在进 `switch` 之前把信封失败折算成等价的 HTTP 状态
+  （鉴权类 → 401,其余 → 503）,复用既有的停机 / 退避分支——策略仍只定义一处。新增
+  `FetchStatus::ServerError`（追加在枚举末尾,按名落盘 `server_error`）,状态章「服务端异常」,
+  不再和网络故障共用「网络异常」;HTTP 5xx 同样归它。
+- **鉴权族的判定依据**:官方错误码表（docs.bigmodel.cn/cn/faq/api-code）把 1000/1001/1003/
+  1005 记为 401;同一端点的对照请求实测伪造 Key → 1000、不带 Authorization → 1001。实现按
+  1000–1009 整段加 401/403 判为鉴权,其余一律瞬态——判错的方向是"多重试几次",而不是
+  "停机等人"。
+- **服务端文案进日志的护栏**:`SanitizeServerText` 去控制字符（日志按行落盘）、按 UTF-8 边界
+  截断到 200 字节;`EnvelopeFailureDetail` 再按当前 Key 抹除,拼成 `code=… 文案` 后才写日志
+  和快照 `error_text`（后者随 cache.json 落盘）。
+- **排查手段**:直接复现请求最省事。`secrets.dat` 是 `QBARSEC2`（按 `config.accounts` 序
+  逐段）,用 DPAPI CurrentUser 解密目标账户那一段,只在内存里用、只发往该平台。
+  `experiments/glm_probe/probe_usage.ps1` 仍只认 `QBARSEC1`,对现网文件会在魔数检查处中止,
+  要用得先改成按账户序取段。
+- **验证**:真 Key / 伪造 Key / 不带 Authorization 三种对照请求;自测 +13 项（信封分类、数字串
+  code、文案整形、调度分流与退避递增、密钥抹除、HTTP 5xx 归类、状态往返与卡片文案）。
