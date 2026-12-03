@@ -510,7 +510,8 @@ README,并把全部在途改动提交。
   和快照 `error_text`（后者随 cache.json 落盘）。
 - **排查手段**:直接复现请求最省事。`secrets.dat` 是 `QBARSEC2`（按 `config.accounts` 序
   逐段）,用 DPAPI CurrentUser 解密目标账户那一段,只在内存里用、只发往该平台。
-  `experiments/glm_probe/probe_usage.ps1` 仍只认 `QBARSEC1`,对现网文件会在魔数检查处中止,
-  要用得先改成按账户序取段。
+  `experiments/glm_probe/probe_usage.ps1` 直接可用（2026-12-03 起支持 `QBARSEC2`:按
+  `config.json` 账户序取第一个 GLM 账户那一段;`-DryRun` 只定位并解密、不发请求;`-OutFile`
+  另起输出名——默认文件名会覆盖 2026-09-12 的锁定样本）。
 - **验证**:真 Key / 伪造 Key / 不带 Authorization 三种对照请求;自测 +13 项（信封分类、数字串
   code、文案整形、调度分流与退避递增、密钥抹除、HTTP 5xx 归类、状态往返与卡片文案）。
