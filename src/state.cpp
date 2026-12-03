@@ -344,6 +344,32 @@ double EffectiveLowCny(const AccountConfig& a, double global_cny) {
     return global_cny;                                      // 0=继承全局
 }
 
+namespace {
+
+// 无速率时的兜底分级（见 ComputeRunwayVerdict）。
+// kPaceTolerancePt：剩余额度% 与剩余时间% 相差在此之内视为同步——剩余百分比取整、刚重置的
+//   头几分钟都有零点几个百分点的出入，不该被说成「消耗略快」；
+// pace = 已用额度进度 ÷ 已过时间进度（1 = 正好按周期均速）：≤ kPaceSlightlyFast 略快，
+//   ≤ kPaceSevere 明显快，再往上按周期均速外推就撑不到重置。
+constexpr double kPaceTolerancePt = 3.0;
+constexpr double kPaceSlightlyFast = 1.5;
+constexpr double kPaceSevere = 2.5;
+
+// 赛跑条同时评估两个窗口时取更危急的一个；同档保留主窗口（观感与此前一致）
+int RunwayUrgency(RunwayVerdict v) {
+    switch (v) {
+        case RunwayVerdict::None: return 0;
+        case RunwayVerdict::PaceHealthy:
+        case RunwayVerdict::Safe: return 1;
+        case RunwayVerdict::AheadOfPace: return 2;
+        case RunwayVerdict::Tight: return 3;
+        case RunwayVerdict::WillDeplete: return 4;
+    }
+    return 0;
+}
+
+} // namespace
+
 RunwayStatus ComputeRunwayVerdict(int remaining_pct, bool tiny_positive,
                                   int64_t duration_sec, int64_t reset_left_sec,
                                   const DepletionEstimate& est) {
@@ -399,14 +425,47 @@ RunwayStatus ComputeRunwayVerdict(int remaining_pct, bool tiny_positive,
         return out;
     }
     if (out.time_left_pct >= 0.0f) {
-        out.verdict = RunwayVerdict::PaceHealthy;
-        if (out.remaining_pct >= out.time_left_pct) {
+        // 无速率可用：比较「已用额度进度」与「已过时间进度」，分级给结论
+        const double consumed = 100.0 - (double)out.remaining_pct;
+        const double elapsed = 100.0 - (double)out.time_left_pct;
+        if (consumed <= 0.0 ||
+            (double)out.remaining_pct + kPaceTolerancePt >= (double)out.time_left_pct) {
+            out.verdict = RunwayVerdict::PaceHealthy;
             out.tone = DetailTone::Ok;
             out.summary = L"余量充裕 · 节奏健康";
-        } else {
+            return out;
+        }
+        const double pace = elapsed > 0.0 ? consumed / elapsed : 0.0;
+        if (pace <= kPaceSlightlyFast) {
+            out.verdict = RunwayVerdict::PaceHealthy;
             out.tone = remaining_pct <= 20 ? DetailTone::Warn : DetailTone::Neutral;
             out.summary = L"消耗略快于周期进度";
+            return out;
         }
+        if (pace <= kPaceSevere) {
+            out.verdict = RunwayVerdict::AheadOfPace;
+            out.tone = DetailTone::Warn;
+            out.summary = L"消耗明显快于周期进度";
+            return out;
+        }
+        // 按周期均速外推就撑不到重置：给出提前量（口径与速率 ETA 的「预计提前」一致）
+        const int64_t elapsed_sec = duration_sec - reset_left_sec;
+        if (elapsed_sec <= 0) { // 时长 / 重置时间不自洽：退一档
+            out.verdict = RunwayVerdict::AheadOfPace;
+            out.tone = DetailTone::Warn;
+            out.summary = L"消耗明显快于周期进度";
+            return out;
+        }
+        const int64_t eta_avg =
+            (int64_t)((double)elapsed_sec * (double)out.remaining_pct / consumed + 0.5);
+        out.margin_sec = eta_avg - reset_left_sec;
+        out.verdict = RunwayVerdict::WillDeplete;
+        const int64_t short_sec = std::max<int64_t>(reset_left_sec - eta_avg, 60);
+        out.tone = (short_sec > reset_left_sec / 2 || remaining_pct <= 15) ? DetailTone::Bad
+                                                                           : DetailTone::Warn;
+        out.summary = L"预计提前 " +
+                      Utf8ToWide(FormatRemainingZh(short_sec, short_sec <= 6LL * 3600)) +
+                      L" 耗尽";
         return out;
     }
     return out;
@@ -1018,11 +1077,13 @@ void FillCardRunway(DetailCard& c, const AccountConfig& a, const ProviderSnapsho
                                  ? (pw->reset_at_utc - now_unix)
                                  : 0;
         DepletionEstimate est;
+        // 速率拟合只用本窗口起点（下次重置 - 时长）之后的样本，不跨重置点
+        const int64_t since_utc = (reset_left > 0 && dur > 0) ? (pw->reset_at_utc - dur) : 0;
         if (hist) {
             if (const AccountHistory* h = hist->Find(a.id)) {
                 for (const auto& wh : h->windows) {
                     if (wh.stable_key == pw->stable_key && wh.samples.size() >= 3) {
-                        est = EstimateDepletion(wh.samples, now_unix);
+                        est = EstimateDepletion(wh.samples, now_unix, since_utc);
                         break;
                     }
                 }
@@ -1035,9 +1096,13 @@ void FillCardRunway(DetailCard& c, const AccountConfig& a, const ProviderSnapsho
     const QuotaWindow* w1 = find_win(k1);
     const QuotaWindow* w2 = find_win(k2);
     RunwayStatus rw = eval_win(w1);
-    // 5h 窗口满额未动时部分平台（如 GLM / Antigravity）不返回 resetTime，
-    // 此时回退用 7d 窗口评估续航赛跑条，避免卡片续航条消失
-    if (rw.verdict == RunwayVerdict::None && w2) rw = eval_win(w2);
+    // 两个窗口都评估，取更危急的一个：周窗口撑不到重置，比 5h 窗口刚重置值得提醒。
+    // 5h 窗口满额未动时部分平台（如 GLM / Antigravity）不返回 resetTime、无结论，
+    // 这一步同时完成了「回退用 7d 窗口评估续航赛跑条」。
+    if (w2) {
+        RunwayStatus rw2 = eval_win(w2);
+        if (RunwayUrgency(rw2.verdict) > RunwayUrgency(rw.verdict)) rw = std::move(rw2);
+    }
     // 两窗均未动（100% 且均无 resetTime）：给出满额可用状态，保持视觉一致
     if (rw.verdict == RunwayVerdict::None) {
         const QuotaWindow* pw = w1 ? w1 : w2;
@@ -1544,12 +1609,13 @@ void RecordSnapshotSamples(AccountHistory& h, const AccountConfig& acc,
 }
 
 DepletionEstimate EstimateDepletion(const std::vector<UsageSample>& samples,
-                                    int64_t now_utc) {
+                                    int64_t now_utc, int64_t since_utc) {
     // 近 2h 窗口；至少 3 个样本、跨度 ≥20 分钟才拟合（过滤单次抖动）
     constexpr int64_t kSpan = 2 * 3600, kMinSpan = 20 * 60;
     std::vector<const UsageSample*> pts;
     for (const auto& s : samples)
-        if (s.pct >= 0 && s.t_utc <= now_utc && s.t_utc >= now_utc - kSpan)
+        if (s.pct >= 0 && s.t_utc <= now_utc && s.t_utc >= now_utc - kSpan &&
+            (since_utc <= 0 || s.t_utc >= since_utc))
             pts.push_back(&s);
     if (pts.size() < 3) return {};
     const int64_t span = pts.back()->t_utc - pts.front()->t_utc;

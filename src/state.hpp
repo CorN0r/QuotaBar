@@ -212,7 +212,8 @@ struct DetailWindowRow {
     float ring_percent = -1.0f;  // >=0 画状态环；-1 无比例语义（金额/次数只画轨道）
 };
 // ---------- 续航 vs 重置 时间赛跑结论（P0.1，纯函数 selftest 覆盖） ----------
-enum class RunwayVerdict { None, PaceHealthy, Safe, Tight, WillDeplete };
+// AheadOfPace：无速率可用、但消耗进度明显快于时间进度（介于"略快"与"紧绷"之间）。
+enum class RunwayVerdict { None, PaceHealthy, Safe, Tight, WillDeplete, AheadOfPace };
 struct RunwayStatus {
     RunwayVerdict verdict = RunwayVerdict::None;
     float remaining_pct = -1.0f;    // 0..100（剩余额度占比）
@@ -220,6 +221,7 @@ struct RunwayStatus {
     int64_t reset_left_sec = 0;     // 距下次重置秒数
     int64_t margin_sec = 0;         // eta - reset_left_sec（>0 富余，<0 提前耗尽）
     std::wstring summary;           // 决策短语："稳撑至重置" / "安全垫仅剩 X" / "预计提前 X 耗尽"
+                                    //          / "消耗(略|明显)快于周期进度"
     DetailTone tone = DetailTone::Neutral;
 };
 struct DepletionEstimate;
@@ -318,13 +320,15 @@ void RecordSnapshotSamples(AccountHistory& h, const AccountConfig& acc,
 bool ApplyIdentityKey(AccountHistory& h, const std::string& key);
 
 // 消耗速率与预计用尽时间（线性拟合近期样本；纯函数）。
+// since_utc > 0 时只用该时刻之后的样本：传窗口起点（下次重置 - 时长），拟合就不跨重置点——
+// 重置时剩余比例上跳，跨重置的回归斜率为正，估不出 ETA，还会把重置前的旧值混进来。
 struct DepletionEstimate {
     bool valid = false;
     double pct_per_hour = 0;   // 负值 = 净消耗（-X%/小时）
     int64_t eta_seconds = 0;   // valid 时 >0：按当前速率到 0% 的秒数
 };
 DepletionEstimate EstimateDepletion(const std::vector<UsageSample>& samples,
-                                    int64_t now_utc);
+                                    int64_t now_utc, int64_t since_utc = 0);
 
 // 今日消耗（余额差分：今日 0 点（本地时区）前最后样本 与 最新样本 之差）。
 // 净增加（充值污染）→ false 不显示。spend_raw 输出两位小数十进制串。

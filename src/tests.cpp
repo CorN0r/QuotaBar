@@ -2383,11 +2383,84 @@ void TestP0Redesign(T& t) {
         t.check(pace.verdict == RunwayVerdict::PaceHealthy && pace.tone == DetailTone::Ok,
                 "p0-runway: 无消耗速率且剩余% > 剩余时间% → 节奏健康");
 
+        // 兜底分级（无速率）：剩余百分比取整、刚重置的头几分钟只有零点几个百分点的出入，
+        // 3 个百分点容差内算同步——不再把刚重置的 5h 窗口（99% vs 99.3%）说成「消耗略快」
+        auto fresh = ComputeRunwayVerdict(99, false, 5 * 3600, 4 * 3600 + 58 * 60, none);
+        t.check(fresh.verdict == RunwayVerdict::PaceHealthy && fresh.tone == DetailTone::Ok &&
+                    fresh.summary == L"余量充裕 · 节奏健康",
+                "p0-runway: 刚重置 99% vs 剩余时间 99.3%（容差内）→ 节奏健康");
+        const int64_t week = 7 * 86400;
+        auto slight = ComputeRunwayVerdict(40, false, week, week * 60 / 100, none);
+        t.check(slight.verdict == RunwayVerdict::PaceHealthy && slight.tone == DetailTone::Neutral &&
+                    slight.summary == L"消耗略快于周期进度",
+                "p0-runway: 消耗进度 ÷ 时间进度 = 1.5 → 略快");
+        auto ahead = ComputeRunwayVerdict(35, false, week, week * 60 / 100, none);
+        t.check(ahead.verdict == RunwayVerdict::AheadOfPace && ahead.tone == DetailTone::Warn &&
+                    ahead.summary == L"消耗明显快于周期进度",
+                "p0-runway: 进度比 1.63 → 明显快（琥珀）");
+        // 真机场景：周余 20%、周期才过 31.5%，近 2h 无净消耗 → 按周期均速外撑不到重置
+        auto severe = ComputeRunwayVerdict(20, false, week, week * 685 / 1000, none);
+        t.check(severe.verdict == RunwayVerdict::WillDeplete && severe.tone == DetailTone::Bad &&
+                    severe.margin_sec < 0 && severe.summary.find(L"预计提前") != npos &&
+                    severe.summary.find(L"耗尽") != npos,
+                "p0-runway: 进度比 2.54（周余 20% 才过 31.5%）→ 按周期均速提前耗尽（红）");
+
         auto inv = ComputeRunwayVerdict(-1, false, 5 * 3600, 1800, none);
         t.check(inv.verdict == RunwayVerdict::None, "p0-runway: 无效百分比 → None");
 
         // 5h 满额无 resetTime 时回退到 7d 窗口评估续航条（GLM / Antigravity 真机场景）
         const int64_t now = MakeUnixForTest(2026, 11, 28, 12, 0, 0);
+
+        // 速率拟合不跨重置点：重置前的旧样本（42% → 34%）不参与，只用重置后的 99 / 98 / 97
+        {
+            std::vector<UsageSample> s;
+            for (int i = 0; i < 9; ++i) s.push_back({now - 9000 + i * 840, 42 - i}); // now-150m … now-38m
+            s.push_back({now - 1500, 99});                                           // 重置在 now-30m
+            s.push_back({now - 600, 98});
+            s.push_back({now, 97});
+            const auto cross = EstimateDepletion(s, now);
+            const auto cut = EstimateDepletion(s, now, now - 1800);
+            t.check(!cross.valid && cut.valid && cut.pct_per_hour < -4.7 &&
+                        cut.pct_per_hour > -4.8 && cut.eta_seconds > 20 * 3600 &&
+                        cut.eta_seconds < 21 * 3600,
+                    "p0-runway: 跨重置的 2h 拟合斜率为正估不出；限定窗口起点后 -4.7%/h、约 20.5h 用尽");
+        }
+        // 两窗都评估、取更危急：5h 刚重置（99%，样本跨重置上跳），周窗口按速率撑不到重置 → 条显示周窗口
+        {
+            AccountConfig ga2;
+            ga2.id = "glm_rw";
+            ga2.type = AccountType::Glm;
+            ProviderSnapshot s2 = MakeGlmTestSnapshot(now);
+            s2.windows[0].remaining_percent = 99;
+            s2.windows[0].reset_at_utc = now + 5 * 3600 - 120;          // 刚重置 2 分钟
+            s2.windows[1].remaining_percent = 18;
+            s2.windows[1].reset_at_utc = now + (int64_t)(4.8 * 86400);  // 4.8 天后重置
+            UsageHistory hist;
+            AccountHistory& ha = hist.accounts.emplace_back();
+            ha.account_id = ga2.id;
+            WindowHistory& h5 = ha.windows.emplace_back();
+            h5.stable_key = "glm_5h";
+            for (int i = 0; i < 9; ++i) h5.samples.push_back({now - 6600 + i * 900, 42 - i});
+            h5.samples.push_back({now - 60, 99});
+            WindowHistory& hw = ha.windows.emplace_back();
+            hw.stable_key = "glm_week";
+            for (int i = 0; i < 9; ++i) hw.samples.push_back({now - 6600 + i * 900, 26 - i}); // 2h 内 26% → 18%
+            auto cards = BuildDetailCards({{&ga2, &s2}}, now, 300, &hist);
+            t.check(cards.size() == 1 && cards[0].runway.verdict == RunwayVerdict::WillDeplete &&
+                        cards[0].runway.tone == DetailTone::Bad &&
+                        cards[0].runway.remaining_pct == 18.0f &&
+                        cards[0].runway.time_left_pct > 68.0f && cards[0].runway.time_left_pct < 69.0f,
+                "p0-runway: 周窗口更危急时赛跑条改显示周窗口（此前只看 5h，会显示「略快」）");
+            // 反过来：两窗都稳时保留主窗口（5h），观感不变
+            s2.windows[1].remaining_percent = 80;
+            hw.samples.clear();
+            for (int i = 0; i < 9; ++i) hw.samples.push_back({now - 6600 + i * 900, 80});  // 周窗口无消耗
+            auto cards2 = BuildDetailCards({{&ga2, &s2}}, now, 300, &hist);
+            t.check(cards2.size() == 1 && cards2[0].runway.remaining_pct == 99.0f &&
+                        cards2[0].runway.verdict == RunwayVerdict::PaceHealthy &&
+                        cards2[0].runway.tone == DetailTone::Ok,
+                "p0-runway: 两窗都不危急时保留 5h 主窗口（刚重置 → 节奏健康，而非「略快」）");
+        }
         AccountConfig ga;
         ga.id = "glm_fb";
         ga.type = AccountType::Glm;
@@ -2395,12 +2468,12 @@ void TestP0Redesign(T& t) {
         gs.windows[0].remaining_percent = 100;
         gs.windows[0].has_reset = false;
         gs.windows[0].reset_at_utc = 0;
-        gs.windows[1].remaining_percent = 57;
+        gs.windows[1].remaining_percent = 90;
         gs.windows[1].has_reset = true;
         gs.windows[1].reset_at_utc = now + 5 * 86400 + 20 * 3600;
         auto gcards = BuildDetailCards({{&ga, &gs}}, now, 300);
         t.check(gcards.size() == 1 && gcards[0].runway.verdict == RunwayVerdict::PaceHealthy &&
-                    gcards[0].runway.remaining_pct == 57.0f &&
+                    gcards[0].runway.remaining_pct == 90.0f &&
                     gcards[0].runway.time_left_pct > 80.0f,
                 "p0-runway: 5h 无重置时间时自动回退 7d 窗口绘制续航条");
 

@@ -11,13 +11,13 @@ Kimi Code · Codex · GLM Coding Plan · DeepSeek · Antigravity —— 余额�
 [![Release](https://img.shields.io/github/v/release/CorN0r/QuotaBar?color=4C7EF9&label=%E6%9C%80%E6%96%B0%E7%89%88)](https://github.com/CorN0r/QuotaBar/releases/latest)
 ![平台](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4)
 ![许可](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-green)
-![自测](https://img.shields.io/badge/%E8%87%AA%E6%B5%8B-455%20%E9%A1%B9-brightgreen)
+![自测](https://img.shields.io/badge/%E8%87%AA%E6%B5%8B-462%20%E9%A1%B9-brightgreen)
 
 **[⬇ 下载最新版](https://github.com/CorN0r/QuotaBar/releases/latest)**
 
 <img src="docs/screenshots/overview.png" width="820" alt="额度看板 —— 账户卡片墙" />
 
-<sub>额度看板：每账户一张卡片 —— 额度仪表、重置倒计时、续航赛跑条（按当前消耗速度判断能否撑到下次重置）；已暂停监控的账户收进底部折叠条。</sub>
+<sub>额度看板：每账户一张卡片 —— 额度仪表、重置倒计时、续航赛跑条（同时看 5h 与周窗口，显示更危急的一个）；已暂停监控的账户收进底部折叠条。</sub>
 
 <img src="docs/screenshots/embedded-taskbar.png" alt="嵌入任务栏" />
 
@@ -36,7 +36,7 @@ Kimi Code · Codex · GLM Coding Plan · DeepSeek · Antigravity —— 余额�
 - **四种显示模式**：**嵌入任务栏**（推荐，融合单行/双行）/ **桌面浮条**（可吸附任务栏、按住 Ctrl 直接拖动）/ **圆环浮标** / 仅托盘。
 - **快览浮层**：点任务栏嵌入条、点托盘图标或按 `Alt+Q`，在任务栏上方直接查看全部账户的额度、重置倒计时与续航预估，不用打开主窗口；密钥失效时在浮层里粘贴新 Key 即可修复。
 - **账户检查器**：点任意卡片，从右侧滑出该账户的用量趋势（近 24 小时 / 7 天 / 30 天，悬停出十字准星）、API Key 管理、「测试连接」、逐账户预警阈值与删除账户。
-- **用量洞察**：每账户滚动采样 30 天历史 —— 趋势折线 + 消耗速率 + **预计用尽时间** + 金额账户今日消耗；卡片上的续航赛跑条按当前消耗速度判断额度能否撑到下次重置。
+- **用量洞察**：每账户滚动采样 30 天历史 —— 趋势折线 + 消耗速率 + **预计用尽时间** + 金额账户今日消耗；卡片上的续航赛跑条同时看 5h 与周两个窗口，按近期消耗速度判断额度能否撑到下次重置，显示更危急的一个。
 - **监控范围三态**：每个账户只有一个开关 —— 钉在任务栏（查询并常驻显示）/ 仅面板（查询，不占任务栏）/ 已暂停（停止查询，收进底部折叠条）。
 - **低额预警**：Win11 Toast 通知（失败自动回落托盘气球）+ 逐账户阈值（继承全局 / 关闭 / 自定义档）。额度重置另有独立提醒：触发范围与提醒方式可选，独立弹窗不受系统勿扰影响。
 - **平台重置监控**：主窗口「重置监控」页汇总 Codex、Antigravity、Claude、Grok Bot 的公开预告和确认，按北京时间展示公告时间与适用范围，支持打开各平台的 [AIHOT 重置日历](https://aihot.news/codex-reset)。首次打开页面或启用预告提醒后，每 10 分钟匿名检查一次，跟随全局查询暂停。
@@ -61,14 +61,14 @@ Kimi Code · Codex · GLM Coding Plan · DeepSeek · Antigravity —— 余额�
 2. 首次运行自动打开主窗口 —— 点「**添加卡片**」粘贴对应平台的 API Key 即建卡即查询；**Codex 免密**：先用 [Codex CLI](https://github.com/openai/codex) 登录一次即可；**Antigravity 免密**：启动 Antigravity 并登录 Google 账户即可，卡片经它的本机服务只读查询（Antigravity 未运行时显示「未运行」，启动后约一分钟内自动连接）。
 3. 托盘左键开关**快览浮层**，双击打开主窗口；右键：快览浮层 / 立即刷新 / 完整工作台 / 显示设置 / 暂停查询 / 仅托盘 / 退出。
 
-自检：`QuotaBar.exe --selftest`（455 项合成自测，不访问网络、不读写任何数据）。
+自检：`QuotaBar.exe --selftest`（462 项合成自测，不访问网络、不读写任何数据）。
 
 ## 🛠 从源码构建
 
 ```bat
 build.bat                                              :: MSVC（VS2022 BuildTools），产出 build\QuotaBar.exe
 cmake -B build-cmake -G "Visual Studio 17 2022" -A x64 :: 备选：CMake
-python tools\make_release.py                           :: 构建 + 455 项自测门禁 + 打包 dist\QuotaBar-vX.Y.Z-x64.zip
+python tools\make_release.py                           :: 构建 + 462 项自测门禁 + 打包 dist\QuotaBar-vX.Y.Z-x64.zip
 ```
 
 > 源码均为 UTF-8；`build.bat` 须保持 GBK + CRLF（cmd 兼容），勿转码。

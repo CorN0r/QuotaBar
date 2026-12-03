@@ -8,7 +8,7 @@ QuotaBar:Windows 11 x64 单进程额度常驻显示小工具（多账户卡片�
 
 ```bat
 build.bat                                    :: 主构建(需 VS2022 BuildTools 的 MSVC,无 CMake 也可)
-D:\Zcode\QuotaBar\build\QuotaBar.exe --selftest   :: 合成自测(455 项,不访问网络、不读写数据目录)
+D:\Zcode\QuotaBar\build\QuotaBar.exe --selftest   :: 合成自测(462 项,不访问网络、不读写数据目录)
 :: 结果:退出码 0=全过;结果追加写 build\selftest.txt(仅真实控制台才打印到屏幕)——文件是 APPEND 语义
 cmake -B build-cmake -G "Visual Studio 17 2022" -A x64   :: 备选构建
 ```
@@ -523,3 +523,24 @@ README,并把全部在途改动提交。
   另起输出名——默认文件名会覆盖 2026-09-12 的锁定样本）。
 - **验证**:真 Key / 伪造 Key / 不带 Authorization 三种对照请求;自测 +13 项（信封分类、数字串
   code、文案整形、调度分流与退避递增、密钥抹除、HTTP 5xx 归类、状态往返与卡片文案）。
+
+## 2026-12-03（三）续航赛跑条：两窗取危急、兜底分级、拟合不跨重置（455→462 项自测全绿）
+
+- **现象**:Antigravity 周窗口只剩 20%、还有 4 天多才重置,卡片赛跑条却写「消耗略快于周期进度」
+  （蓝色）。用户在发版前发现,发版因此暂停（1.4.0 的包当时已打好:版本号与发行说明的改动已
+  还原、zip 已删,待用户确认后再发）。
+- **原因**（`state.cpp` `FillCardRunway` / `ComputeRunwayVerdict`）:①条只评估 5h 主窗口,仅当它
+  没数据才退到周窗口——周窗口再危急也不体现;②速率 `EstimateDepletion` 取近 2h 样本做线性
+  回归,刚重置时样本从 35% 上跳到 99%,斜率为正 → 估不出 ETA;③无 ETA 走兜底,只比较
+  「剩余% ≥ 剩余时间%」,99 < 99.3 的舍入差就判"略快",且这一句不分轻重。
+- **修法**:`FillCardRunway` 两窗都评估,`RunwayUrgency` 取更危急的一个（None 0 / PaceHealthy、
+  Safe 1 / AheadOfPace 2 / Tight 3 / WillDeplete 4;同档保留 5h 主窗口,观感不变）。
+  `ComputeRunwayVerdict` 兜底分支:容差 `kPaceTolerancePt`=3 个百分点;pace = 已用进度 ÷ 已过
+  时间,≤1.5 略快、≤2.5 明显快（新增枚举值 `RunwayVerdict::AheadOfPace`,琥珀）、再往上按周期
+  均速外推给「预计提前 X 耗尽」（`margin_sec` 同口径）。`EstimateDepletion` 加 `since_utc`
+  参数,调用方传窗口起点（下次重置 - 时长）,拟合不跨重置点。
+- **判读口径**:条上填充=剩余额度%,白色刻度=距重置剩余时间占比;顶栏「N 项临近耗尽」计的是
+  WillDeplete + Tight,AheadOfPace 不计。修后真机:同一张卡显示红色「预计提前 4天11小时 耗尽」。
+- **未做**:周窗口的速率拟合仍用 2h 跨度（突发消耗时 ETA 偏敏感）;README 截图
+  `overview` / `quick-peek` 里 Antigravity 卡仍是修前的结论,发版前随版本号一起重拍。
+- 自测 +7 项（容差、三档分级、跨重置拟合、两窗取危急、同档保留主窗口）。
