@@ -15,13 +15,18 @@ Kimi Code · Codex · GLM Coding Plan · DeepSeek · Antigravity —— 余额�
 
 **[⬇ 下载最新版](https://github.com/CorN0r/QuotaBar/releases/latest)**
 
-<img src="docs/screenshots/overview.png" width="820" alt="额度详情 —— 账户卡片墙" />
+<img src="docs/screenshots/overview.png" width="820" alt="额度看板 —— 账户卡片墙" />
 
-<sub>额度详情：每账户一张卡片 —— 额度仪表、到期倒计时、30 天趋势、预计用尽时间；点「设置 ▾」就地展开别名 / 密钥 / 阈值。</sub>
+<sub>额度看板：每账户一张卡片 —— 额度仪表、重置倒计时、续航赛跑条（按当前消耗速度判断能否撑到下次重置）；已暂停监控的账户收进底部折叠条。</sub>
 
 <img src="docs/screenshots/embedded-taskbar.png" alt="嵌入任务栏" />
 
-<sub>嵌入模式：融合进任务栏的两行小条（也可单行），原厂图标 + 双窗口额度。</sub>
+<sub>嵌入模式：融合进任务栏的小条（单行 / 双行），原厂图标 + 双窗口额度。</sub>
+
+<img src="docs/screenshots/quick-peek.png" width="360" alt="快览浮层" />
+<img src="docs/screenshots/account-inspector.png" width="450" alt="账户检查器" />
+
+<sub>快览浮层：点嵌入条、托盘图标或按 Alt+Q，在任务栏上方直接查看全部账户。账户检查器：点卡片，从右侧滑出该账户的用量趋势、Key 管理与预警阈值。</sub>
 
 </div>
 
@@ -41,8 +46,13 @@ Kimi Code · Codex · GLM Coding Plan · DeepSeek · Antigravity —— 余额�
 - **原生 Win32**：单进程、单文件 exe（约 1 MB，静态 CRT，无运行时依赖）；高 DPI、全屏自动隐藏、Explorer 重启自恢复、开机自启可选。
 
 <p align="center">
-<img src="docs/screenshots/display-settings.png" width="680" alt="显示设置" /><br/>
-<sub>显示设置：模式 / 外观 / 位置微调 / 刷新与提醒 / 启动与数据，全部即调即存。</sub>
+<img src="docs/screenshots/reset-monitor.png" width="680" alt="重置监控" /><br/>
+<sub>重置监控：汇总 Codex、Antigravity、Claude、Grok Bot 的公开重置公告与确认记录，按北京时间展示（数据来源 AIHOT）。</sub>
+</p>
+
+<p align="center">
+<img src="docs/screenshots/display-settings.png" width="680" alt="显示与系统" /><br/>
+<sub>显示与系统：实时预览与密度预设 / 外观与主题 / 位置定位 / 刷新与提醒 / 启动与数据，所见即所得、自动保存。</sub>
 </p>
 
 ## 🚀 快速开始
