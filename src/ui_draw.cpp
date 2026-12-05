@@ -32,21 +32,28 @@ void SetLayoutDpi(HWND wnd) {
 }
 
 HFONT g_edit_mono = nullptr; // 输入框字体：等宽（Key/数值）
+static HFONT g_edit_ui = nullptr; // 别名输入框使用界面字体
 int g_edit_font_dpi = 0;
 void RefreshEditFonts() {
-    if (g_edit_font_dpi == g_layout_dpi && g_edit_mono) return;
+    if (g_edit_font_dpi == g_layout_dpi && g_edit_mono && g_edit_ui) return;
     if (g_edit_mono) DeleteObject(g_edit_mono);
+    if (g_edit_ui) DeleteObject(g_edit_ui);
     int h = -MulDiv(10, g_layout_dpi, 72);
-    g_edit_mono = CreateFontW(h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-                              theme::kFontMono);
+    const auto make_font = [h](const wchar_t* face) {
+        return CreateFontW(h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                           CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+    };
+    g_edit_mono = make_font(theme::kFontMono);
+    g_edit_ui = make_font(theme::UiFontFamily());
     g_edit_font_dpi = g_layout_dpi;
 }
 void ApplyEditFonts(HWND root) {
     RefreshEditFonts();
     EnumChildWindows(root, [](HWND h, LPARAM) -> BOOL {
-        SendMessageW(h, WM_SETFONT, (LPARAM)g_edit_mono, TRUE);
+        int id = GetDlgCtrlID(h);
+        HFONT font = (id == kEditAddAlias || id == kEditInspAlias) ? g_edit_ui : g_edit_mono;
+        SendMessageW(h, WM_SETFONT, (LPARAM)font, TRUE);
         return TRUE;
     }, 0);
 }

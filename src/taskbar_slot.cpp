@@ -6,6 +6,7 @@
 #include "taskbar_slot.hpp"
 #include "log.hpp"
 #include "provider_icons.hpp"
+#include "theme.hpp"
 #include "util.hpp"
 #include <d2d1_1.h>
 #include <d3d11.h>
@@ -1093,13 +1094,14 @@ void TaskbarSlot::SetFont() {
     fmt_.Reset();
     fmt_value_.Reset();
     if (!dwf_ || font_px_ <= 0) return;
-    if (FAILED(dwf_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+    const wchar_t* face = theme::UiFontFamily();
+    if (FAILED(dwf_->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                       DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                                       (float)font_px_, L"", &fmt_)))
         return;
     // 值行小一档(0.8×)：名称/值两行层级更清晰，也为内容自适应宽度腾出空间
     const int vpx = (int)std::max(6 * dpi_ / 96, font_px_ * 4 / 5);
-    if (FAILED(dwf_->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+    if (FAILED(dwf_->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                       DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                                       (float)vpx, L"", &fmt_value_)))
         fmt_value_ = fmt_; // 失败退化为同字号(内容仍可显示)

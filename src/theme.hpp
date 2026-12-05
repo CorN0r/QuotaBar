@@ -73,7 +73,7 @@ bool HandleDialogMessage(HWND wnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT* out)
 // ---- 设计 token：字号阶梯（DIP；主窗口唯一允许的档位） ----
 // 语义档而非裸字号：Txt/Measure/Ts 只收 TypeSize，裸字面量无法编译（编译期护栏）。
 // 层级逻辑同 Fluent 2 type ramp：正文唯一档（强调用 bold），辅助文字下限 = 正文。
-// 等宽 kFontMono 仅用于 API Key/路径/命令等"代码"内容；数值、时间戳一律 Segoe UI。
+// 等宽 kFontMono 适用于 API Key、ASCII 数字和时间戳等需要等宽的内容。
 enum class TypeSize {
     Hero,  // 26：单一主数值（余额/偏移大数字）
     Num,   // 20：页面标题、卡内窗口数值
@@ -97,15 +97,17 @@ constexpr float TypeSizeDip(TypeSize s) {
 // ---- 文本原语（像素坐标；GDI+ 抗锯齿，支持对齐/换行/省略） ----
 struct TextStyle {
     float px = 12;            // 字号（设备像素，调用方按 DPI 换算）
-    bool bold = false;
+    bool bold = false;       // 默认字体优先用中等字重，显式指定字体时用粗体
     COLORREF color = kText;
     int alpha = 255;
     int align = 0;            // 0=左 1=中 2=右
     int valign = 0;           // 0=上 1=中
     bool wrap = false;        // true=按矩形宽换行；false=单行
     bool ellipsis = true;     // 超宽以省略号截断（wrap=false 时水平方向生效）
-    const wchar_t* face = nullptr; // nullptr=Segoe UI；等宽/数值文本传 kFontMono
+    const wchar_t* face = nullptr; // nullptr=界面默认字体；ASCII 等宽文本传 kFontMono
 };
+// 已安装的界面字体。GDI+、GDI 和 DirectWrite 共用。
+const wchar_t* UiFontFamily();
 // 等宽字体（stitch 设计稿 label-code/label-numeric 的 JetBrains Mono 系统近似；Win11 自带）
 inline constexpr const wchar_t* kFontMono = L"Cascadia Mono";
 void DrawTextPx(HDC hdc, const RECT& rc, const wchar_t* text, const TextStyle& ts);

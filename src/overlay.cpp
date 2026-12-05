@@ -307,7 +307,7 @@ void Overlay::ApplyPosition() {
 std::pair<int, int> Overlay::MeasureModel(const DisplayModel& model, int font_px, int dpi) {
     (void)dpi;
     // GDI+ 已由成员 gdiplus_ 常驻持有（Create/Destroy 配对），无需每次 Startup/Shutdown
-    Gdiplus::Font font(L"Segoe UI", (Gdiplus::REAL)font_px * 72.0f / 96.0f,
+    Gdiplus::Font font(theme::UiFontFamily(), (Gdiplus::REAL)font_px * 72.0f / 96.0f,
                        Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
     Gdiplus::Bitmap bmp(1, 1, PixelFormat32bppPARGB);
     Gdiplus::Graphics g(&bmp);
@@ -356,7 +356,7 @@ void Overlay::Paint() {
         // 字号与 MeasureModel 同源（font_px 已含 dpi 缩放，px→pt 回退）：DIB Graphics
         // 恒为 96 DPI，裸 UnitPoint 只会渲染 pt*4/3 像素——高 DPI 下字比测量的窗口小
         // dpi/96 倍（150% 缩到 2/3、200% 缩到 1/2，实测口径差）
-        Gdiplus::Font font(L"Segoe UI", (Gdiplus::REAL)font_px * 72.0f / 96.0f,
+        Gdiplus::Font font(theme::UiFontFamily(), (Gdiplus::REAL)font_px * 72.0f / 96.0f,
                            Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
         Gdiplus::StringFormat sf(Gdiplus::StringFormat::GenericTypographic());
 
@@ -498,14 +498,14 @@ void Overlay::PaintRings() {
                 float cpx = (float)Scaled(10); // 基准字号(渲染 px,DIB Graphics 恒 96 DPI)
                 Gdiplus::RectF box;
                 for (;;) { // Font 不可赋值:循环内构造测,出循环后按落定字号重建
-                    Gdiplus::Font cfont(L"Segoe UI", (Gdiplus::REAL)cpx * 72.0f / 96.0f,
+                    Gdiplus::Font cfont(theme::UiFontFamily(), (Gdiplus::REAL)cpx * 72.0f / 96.0f,
                                         Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
                     g.MeasureString(it.center.c_str(), (INT)it.center.size(), &cfont,
                                     Gdiplus::RectF(0, 0, 4096, 512), &plain, &box);
                     if ((box.Width <= safe && box.Height <= safe) || cpx <= min_px) break;
                     cpx = std::max(min_px, cpx - (float)Scaled(1) * 0.5f);
                 }
-                const Gdiplus::Font cfont(L"Segoe UI", (Gdiplus::REAL)cpx * 72.0f / 96.0f,
+                const Gdiplus::Font cfont(theme::UiFontFamily(), (Gdiplus::REAL)cpx * 72.0f / 96.0f,
                                           Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
                 Gdiplus::SolidBrush cb(Gac(it.value_color, alpha));
                 g.DrawString(it.center.c_str(), (INT)it.center.size(), &cfont,
@@ -543,14 +543,14 @@ void Overlay::PaintRings() {
                             (Gdiplus::REAL)pic->GetHeight(), Gdiplus::UnitPixel, &ia);
             } else {
                 wchar_t letter[2] = {it.badge, 0};
-                Gdiplus::Font bfont(L"Segoe UI", (Gdiplus::REAL)Scaled(11) * 72.0f / 96.0f,
+                Gdiplus::Font bfont(theme::UiFontFamily(), (Gdiplus::REAL)Scaled(11) * 72.0f / 96.0f,
                                     Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
                 Gdiplus::SolidBrush lb(Gdiplus::Color((BYTE)alpha, 255, 255, 255));
                 g.DrawString(letter, 1, &bfont, Gdiplus::RectF(bx, by - Scaled(1), b, b), &csf, &lb);
             }
         }
         if (test_label_) {
-            Gdiplus::Font tf(L"Segoe UI", (Gdiplus::REAL)Scaled(9) * 72.0f / 96.0f,
+            Gdiplus::Font tf(theme::UiFontFamily(), (Gdiplus::REAL)Scaled(9) * 72.0f / 96.0f,
                              Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
             Gdiplus::SolidBrush tb(Gdiplus::Color(255, 255, 176, 32));
             g.DrawString(L"[测试]", 4, &tf,
