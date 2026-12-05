@@ -8,8 +8,9 @@
 namespace qb {
 
 enum Ic {
-    IcNone = 0, IcSync, IcMin, IcMax, IcRestore, IcClose, IcDonut, IcTune, IcEye, IcCopy, IcClear, IcLock, IcRestart, IcInfo, IcBell, IcCheck, IcMinus, IcPlus,
-    IcSave, IcTrash, IcGrid, IcKeyboard, IcMonitor, IcCode
+    IcNone = 0, IcSync, IcMin, IcMax, IcRestore, IcClose, IcDonut, IcTune, IcEye, IcEyeOff, IcCopy, IcClear, IcLock, IcRestart, IcInfo, IcBell, IcCheck, IcMinus, IcPlus,
+    IcSave, IcTrash, IcGrid, IcKeyboard, IcMonitor, IcCode, IcGrip, IcPin, IcPause, IcExternal,
+    IcMove, IcBolt, IcChevronR, IcChevronD
 };
 
 // 图标：圆头描边几何近似（stroke_dip 为 DIP 单位线宽，按注入 DPI 换算像素）

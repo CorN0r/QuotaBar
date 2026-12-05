@@ -38,8 +38,8 @@ if exist quota_bar.res set RES=quota_bar.res
 cl /nologo /W4 /permissive- /Zc:preprocessor /EHsc /O1 /GL /GF /Gy /Gw /Zc:inline /utf-8 /std:c++20 ^
   /MT /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS ^
   %ROOT%src\main.cpp %ROOT%src\util.cpp %ROOT%src\json.cpp %ROOT%src\log.cpp ^
-  %ROOT%src\storage.cpp %ROOT%src\state.cpp %ROOT%src\providers.cpp %ROOT%src\provider_icons.cpp %ROOT%src\http.cpp ^
-  %ROOT%src\scheduler.cpp %ROOT%src\overlay.cpp %ROOT%src\taskbar_slot.cpp %ROOT%src\theme.cpp %ROOT%src\ui_icons.cpp %ROOT%src\ui_layout.cpp %ROOT%src\quota_layout.cpp %ROOT%src\disp_layout.cpp %ROOT%src\quota_page.cpp %ROOT%src\display_page.cpp %ROOT%src\ui_draw.cpp %ROOT%src\detail_shell.cpp %ROOT%src\tray_area.cpp %ROOT%src\notify.cpp %ROOT%src\app.cpp %ROOT%src\tests.cpp ^
+  %ROOT%src\storage.cpp %ROOT%src\state.cpp %ROOT%src\providers.cpp %ROOT%src\aihot.cpp %ROOT%src\provider_icons.cpp %ROOT%src\http.cpp ^
+  %ROOT%src\scheduler.cpp %ROOT%src\overlay.cpp %ROOT%src\taskbar_slot.cpp %ROOT%src\theme.cpp %ROOT%src\ui_icons.cpp %ROOT%src\ui_layout.cpp %ROOT%src\quota_layout.cpp %ROOT%src\disp_layout.cpp %ROOT%src\flyout_layout.cpp %ROOT%src\flyout_wnd.cpp %ROOT%src\inspector_drawer.cpp %ROOT%src\quota_page.cpp %ROOT%src\reset_page.cpp %ROOT%src\display_page.cpp %ROOT%src\ui_draw.cpp %ROOT%src\detail_shell.cpp %ROOT%src\tray_area.cpp %ROOT%src\notify.cpp %ROOT%src\app.cpp %ROOT%src\tests.cpp ^
   %RES% ^
   /link /LTCG /OPT:REF /OPT:ICF /NXCOMPAT /DYNAMICBASE %MANIFEST% /SUBSYSTEM:WINDOWS ^
   /ENTRY:wWinMainCRTStartup /OUT:QuotaBar.exe ^

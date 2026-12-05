@@ -200,8 +200,44 @@ void StrokeRoundRect(Gdiplus::Graphics& g, const Gdiplus::RectF& rc, Gdiplus::RE
     g.DrawPath(&pen, &path);
 }
 
+struct UiFonts {
+    const wchar_t* regular;
+    const wchar_t* medium;
+};
+
+const UiFonts& InstalledUiFonts() {
+    static const UiFonts fonts = [] {
+        GdiplusSession session;
+        constexpr UiFonts candidates[] = {
+            {L"HarmonyOS Sans SC", L"HarmonyOS Sans SC Medium"},
+            {L"Microsoft YaHei UI", nullptr},
+            {L"Segoe UI", L"Segoe UI Semibold"},
+        };
+        for (const UiFonts& candidate : candidates) {
+            Gdiplus::FontFamily regular(candidate.regular);
+            if (!regular.IsAvailable() || !regular.IsStyleAvailable(Gdiplus::FontStyleRegular))
+                continue;
+            if (candidate.medium) {
+                Gdiplus::FontFamily medium(candidate.medium);
+                if (medium.IsAvailable() && medium.IsStyleAvailable(Gdiplus::FontStyleRegular))
+                    return candidate;
+            }
+            if (regular.IsStyleAvailable(Gdiplus::FontStyleBold))
+                return UiFonts{candidate.regular, nullptr};
+        }
+        return UiFonts{L"Segoe UI", nullptr};
+    }();
+    return fonts;
+}
+
 Gdiplus::Font MakeFont(float px, bool bold, const wchar_t* face = nullptr) {
-    return Gdiplus::Font(face ? face : L"Segoe UI", px,
+    if (!face) {
+        const UiFonts& fonts = InstalledUiFonts();
+        if (bold && fonts.medium)
+            return Gdiplus::Font(fonts.medium, px, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        face = fonts.regular;
+    }
+    return Gdiplus::Font(face, px,
                          bold ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular,
                          Gdiplus::UnitPixel);
 }
@@ -387,6 +423,7 @@ void TryDarkTheme(HWND h) {
 } // namespace
 
 void EnsureGdiplus() { GdiplusOnce(); }
+const wchar_t* UiFontFamily() { return InstalledUiFonts().regular; }
 
 void SetUiTheme(bool dark) {
     if (dark == g_dark && g_theme_gen > 0) return;

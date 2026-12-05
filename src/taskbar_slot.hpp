@@ -85,12 +85,20 @@ const char* SlotDegradeText(SlotDegrade d); // UTF-8 短语（日志/提示）
 void ComputeEmbedCols(const std::vector<float>& name_w, const std::vector<float>& value_w,
                       float gap, float avail, std::vector<float>& col_w, float& total);
 
+// P2 直操定位：由起点偏移 DIP 与水平像素位移反推新偏移（纯函数，钳制至 [-200, 200] DIP）
+int ComputeSlotDragOffsetDip(int start_offset_dip, int delta_px, int dpi);
+
 // ---------- 窗口对象（仅 UI 线程） ----------
 
 class TaskbarSlot {
 public:
     // 降级进入（degraded=true，每 episode 一次）或恢复（false）回调
     using StatusFn = std::function<void(bool degraded, const char* why)>;
+    // 嵌入条点击回调（P1：左键弹 Quick Peek 浮层、右键弹快捷菜单；screen_rc=嵌入条屏幕矩形）
+    using ClickFn = std::function<void(bool right_click, const RECT& screen_rc)>;
+    // P2 原地直操定位回调（拖动中实时反馈 / 松手落盘 / 右键或双击退出）
+    using OffsetFn = std::function<void(int dip)>;
+    using VoidFn = std::function<void()>;
 
     TaskbarSlot();
     ~TaskbarSlot();
@@ -105,6 +113,15 @@ public:
     void Poll();                    // 1s 轮询（Embed 期由 app 定时器驱动）
     void Deactivate();              // 切出 Embed：隐藏停窗，保留对象供再入
     void SetStatusCallback(StatusFn fn) { status_cb_ = std::move(fn); }
+    void SetClickCallback(ClickFn fn) { click_cb_ = std::move(fn); }
+    void SetArrangeCallbacks(OffsetFn live_cb, OffsetFn commit_cb, VoidFn exit_cb) {
+        arrange_live_cb_ = std::move(live_cb);
+        arrange_commit_cb_ = std::move(commit_cb);
+        arrange_exit_cb_ = std::move(exit_cb);
+    }
+    void SetArrangeMode(bool on);   // P2：进入/退出原地拖动定位（蓝虚线框 + 水平拖拽）
+    bool IsArrangeMode() const { return arrange_mode_; }
+    bool ScreenRect(RECT& out) const; // 可见时返回屏幕矩形供浮层锚定
 
     bool active() const { return active_; }
     HWND hwnd() const { return wnd_; }
@@ -138,6 +155,7 @@ private:
     void EnterDegrade(SlotDegrade d); // 转移记录 + 日志 + 回调（每 episode 一次）
     void ClearDegrade();       // 恢复（日志 + 回调）
     void HideWnd() { SetVisible(false); }
+    void ApplyInteractivity(); // 按 cfg_.slot_interactive 动态切换穿透/可点态
 
     static LRESULT CALLBACK SlotProc(HWND h, UINT m, WPARAM w, LPARAM l);
 
@@ -170,7 +188,17 @@ private:
     // 现场失败时兜底保持不动;宿主重建/更换时清空。
     HWND start_hwnd_ = nullptr; // 最近一次现场成功找到的开始按钮句柄
     RECT start_cached_{};       // 对应矩形(句柄已亡时的兜底;零值=无缓存)
+    bool hover_ = false;        // 光标悬停在嵌入条上（绘制微弱 Win11 胶囊背板）
+    bool hover_tracked_ = false;
+    bool arrange_mode_ = false; // P2 原地拖动定位模式（蓝虚线框 + 左右拖拽）
+    bool arrange_dragging_ = false;
+    int drag_start_x_ = 0;
+    int drag_start_offset_ = 0;
     StatusFn status_cb_;
+    ClickFn click_cb_;
+    OffsetFn arrange_live_cb_;
+    OffsetFn arrange_commit_cb_;
+    VoidFn arrange_exit_cb_;
 
     // 渲染（ComPtr 成员）。实机验证组合(2026-09-05,详见 taskbar_slot.cpp 顶部结论):
     //   窗口 = 顶层 WS_POPUP 创建后 SetParent(出生即子窗不合成);

@@ -33,6 +33,11 @@ public:
     // 拖放落位回调（松手即存 → 携带应持久化的 DisplayConfig）
     using AdjustEndFn = std::function<void(bool save, const std::optional<DisplayConfig>& next)>;
     void SetAdjustEndCallback(AdjustEndFn fn) { adjust_cb_ = std::move(fn); }
+    void SetArrangeExitCallback(std::function<void()> fn) { arrange_exit_cb_ = std::move(fn); }
+    // P2 原地直操定位模式（无需按住 Ctrl，直接高亮虚线框可拖；同时支持浮条与圆环）
+    void SetArrangeMode(bool on);
+    bool IsArrangeMode() const { return arrange_mode_; }
+    void OnArrangeExit();
 
     Overlay();                // 构造/析构在 overlay.cpp 定义
     ~Overlay();               // （gdiplus_ 需完整 GdiPlusToken，避免头内联展开）
@@ -99,10 +104,12 @@ private:
     DisplayConfig cfg_;
     bool visible_ = false;
     bool suppressed_ = false;      // 嵌入模式抑制：一切路径不得点亮浮窗
-    bool grabbable_ = false;       // Ctrl+悬停：临时可抓取（穿透已取消、虚线提示）
+    bool grabbable_ = false;       // Ctrl+悬停 或 P2 直操模式：临时可抓取（穿透已取消、虚线提示）
+    bool arrange_mode_ = false;    // P2 原地直操定位模式（免按 Ctrl，支持浮条与圆环）
     bool dragging_ = false;        // 拖动中（SetCapture 跟手）
     POINT grab_off_{};             // 按下点相对窗口左上角偏移（拖动保持抓取点）
     AdjustEndFn adjust_cb_;        // 松手落位通知（持久化由宿主完成）
+    std::function<void()> arrange_exit_cb_;
     POINT saved_pos_{};            // 当前上屏位置（PresentSurface_ 复用）
     int dpi_ = 96;
     SIZE size_{};                  // 当前物理像素尺寸

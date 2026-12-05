@@ -107,7 +107,7 @@ bool LoadConfig(AppConfig& c) {
         return false;
     }
     c.query.interval_sec = std::min(std::max(c.query.interval_sec, 60), 3600);
-    if (c.accounts.empty()) c.accounts = AppConfig::Defaults();
+    // 允许合法的空账户列表（首次环境雷达引导 / 清除数据后），不再强塞 4 张未配置默认卡
     return true;
 }
 bool SaveConfig(const AppConfig& c) {
@@ -130,6 +130,7 @@ std::string ConfigIo::Dump(const AppConfig& c) {
     s += "\"config_version\":2,";
     s += "\"display\":{";
     s += "\"mode\":" + std::to_string((int)c.display.mode) + ",";
+    s += "\"last_hud_mode\":" + std::to_string((int)c.display.last_hud_mode) + ",";
     s += "\"free_pos_x\":" + std::to_string(c.display.free_pos_x_dip) + ",";
     s += "\"free_pos_y\":" + std::to_string(c.display.free_pos_y_dip) + ",";
     s += std::string("\"bar_snap\":") + (c.display.bar_snap ? "true" : "false") + ",";
@@ -143,17 +144,22 @@ std::string ConfigIo::Dump(const AppConfig& c) {
     s += std::string("\"brand_color_names\":") + (c.display.brand_color_names ? "true" : "false") + ",";
     s += std::string("\"embed_show_names\":") + (c.display.embed_show_names ? "true" : "false") + ",";
     s += std::string("\"embed_show_windows\":") + (c.display.embed_show_windows ? "true" : "false") + ",";
-    s += std::string("\"embed_brand_icons\":") + (c.display.embed_brand_icons ? "true" : "false");
+    s += std::string("\"embed_brand_icons\":") + (c.display.embed_brand_icons ? "true" : "false") + ",";
+    s += std::string("\"slot_interactive\":") + (c.display.slot_interactive ? "true" : "false");
     s += "},";
     s += "\"query\":{";
     s += "\"interval_sec\":" + std::to_string(c.query.interval_sec) + ",";
     s += std::string("\"power_save\":") + (c.query.power_save ? "true" : "false") + ",";
     s += std::string("\"pause\":") + (c.query.pause ? "true" : "false") + ",";
-    s += std::string("\"autostart\":") + (c.query.autostart ? "true" : "false");
+    s += std::string("\"autostart\":") + (c.query.autostart ? "true" : "false") + ",";
+    s += std::string("\"hotkey_enabled\":") + (c.query.hotkey_enabled ? "true" : "false");
     s += "},";
     s += "\"notify\":{";
     s += std::string("\"enabled\":") + (c.notify.enabled ? "true" : "false") + ",";
     s += std::string("\"reset_reminder\":") + (c.notify.reset_reminder ? "true" : "false") + ",";
+    s += std::string("\"aihot_reset_reminder\":") + (c.notify.aihot_reset_reminder ? "true" : "false") + ",";
+    s += "\"reset_trigger\":" + std::to_string(c.notify.reset_trigger) + ",";
+    s += "\"reset_popup_mode\":" + std::to_string(c.notify.reset_popup_mode) + ",";
     s += "\"kimi_threshold_pct\":" + std::to_string(c.notify.kimi_threshold_pct) + ",";
     sprintf_s(buf, "\"deepseek_threshold_cny\":%.2f", c.notify.deepseek_threshold_cny);
     s += buf;
@@ -171,8 +177,11 @@ std::string ConfigIo::Dump(const AppConfig& c) {
         s += "\"alias\":" + JStr(a.alias) + ",";
         s += std::string("\"enabled\":") + (a.enabled ? "true" : "false") + ",";
         s += std::string("\"card_visible\":") + (a.card_visible ? "true" : "false") + ",";
+        s += std::string("\"hud_pinned\":") + (a.hud_pinned ? "true" : "false") + ",";
         s += "\"cred_rev\":" + std::to_string(a.cred_rev) + ",";
-        s += "\"alert_pct\":" + std::to_string(a.alert_pct);
+        s += "\"alert_pct\":" + std::to_string(a.alert_pct) + ",";
+        sprintf_s(buf, "\"alert_cny\":%.2f", a.alert_cny);
+        s += buf;
         s += "}";
     }
     s += "]";
@@ -189,6 +198,15 @@ bool ConfigIo::Load(const std::string& text, AppConfig& c) {
         c.display.mode = (DisplayMode)(int)std::min<int64_t>(std::max<int64_t>(mode, 0), 4);
         // 旧「贴靠任务栏外侧」(0) 已并入浮条：迁移为 Free + 吸附任务栏（位置语义不变）
         if (c.display.mode == DisplayMode::Docked) c.display.mode = DisplayMode::Free;
+    }
+    int64_t lhm = 3;
+    if (d.Find("last_hud_mode").AsInt(lhm)) {
+        DisplayMode lm = (DisplayMode)(int)std::min<int64_t>(std::max<int64_t>(lhm, 0), 4);
+        if (lm == DisplayMode::Docked) lm = DisplayMode::Free;
+        if (lm == DisplayMode::TrayOnly) lm = DisplayMode::Embed;
+        c.display.last_hud_mode = lm;
+    } else if (c.display.mode != DisplayMode::TrayOnly) {
+        c.display.last_hud_mode = c.display.mode;
     }
     int64_t t = 0;
     if (d.Find("free_pos_x").AsInt(t)) c.display.free_pos_x_dip = (int)t;
@@ -220,16 +238,27 @@ bool ConfigIo::Load(const std::string& text, AppConfig& c) {
     c.display.embed_show_names = d.Find("embed_show_names").AsBool(true);
     c.display.embed_show_windows = d.Find("embed_show_windows").AsBool(true);
     c.display.embed_brand_icons = d.Find("embed_brand_icons").AsBool(false);
+    c.display.slot_interactive = d.Find("slot_interactive").AsBool(true);
 
     const JsonValue& q = root->Find("query");
     if (q.Find("interval_sec").AsInt(t)) c.query.interval_sec = (int)t;
     c.query.power_save = q.Find("power_save").AsBool(false);
     c.query.pause = q.Find("pause").AsBool(false);
     c.query.autostart = q.Find("autostart").AsBool(false);
+    c.query.hotkey_enabled = q.Find("hotkey_enabled").AsBool(true);
 
     const JsonValue& n = root->Find("notify");
     c.notify.enabled = n.Find("enabled").AsBool(false);
     c.notify.reset_reminder = n.Find("reset_reminder").AsBool(true);
+    c.notify.aihot_reset_reminder = n.Find("aihot_reset_reminder").AsBool(false);
+    int64_t rtrig = 0;
+    if (n.Find("reset_trigger").AsInt(rtrig)) {
+        c.notify.reset_trigger = (int)std::min<int64_t>(std::max<int64_t>(rtrig, 0), 2);
+    }
+    int64_t rmode = 0;
+    if (n.Find("reset_popup_mode").AsInt(rmode)) {
+        c.notify.reset_popup_mode = (int)std::min<int64_t>(std::max<int64_t>(rmode, 0), 2);
+    }
     int64_t thr = 20;
     if (n.Find("kimi_threshold_pct").AsInt(thr)) {
         c.notify.kimi_threshold_pct = (int)std::min<int64_t>(std::max<int64_t>(thr, 1), 99);
@@ -268,18 +297,36 @@ bool ConfigIo::Load(const std::string& text, AppConfig& c) {
             a.enabled = ja.Find("enabled").AsBool(true);
             a.card_visible = ja.Find("card_visible").AsBool(true);
             ja.Find("cred_rev").AsInt(a.cred_rev);
+            if (ja.Find("hud_pinned").IsBool()) {
+                a.hud_pinned = ja.Find("hud_pinned").AsBool(true);
+            } else {
+                // 旧版 v2 迁移：被隐藏的未配置 API Key 默认卡自动转入「已暂停」，避免幽灵后台态
+                if (a.enabled && !a.card_visible && a.cred_rev == 0 && ProviderUsesApiKey(a.type)) {
+                    a.enabled = false;
+                    a.hud_pinned = false;
+                } else {
+                    a.hud_pinned = true;
+                }
+            }
             int64_t ap = 0;
             if (ja.Find("alert_pct").AsInt(ap)) {
                 a.alert_pct = (ap == 1) ? 1
                                         : (int)std::min<int64_t>(std::max<int64_t>(ap, 0), 95);
                 if (a.alert_pct != 0 && a.alert_pct != 1 && a.alert_pct < 5) a.alert_pct = 0;
             }
+            const JsonValue& jac = ja.Find("alert_cny");
+            if (jac.IsNumber()) {
+                double ac = jac.AsDouble(0.0);
+                if (ac < 0.0) a.alert_cny = -1.0;
+                else if (ac == 0.0) a.alert_cny = 0.0;
+                else a.alert_cny = std::min(std::max(ac, 0.5), 99999.0);
+            }
             if (a.id.empty()) continue;
             if (!ProviderUsesApiKey(a.type)) a.cred_rev = 1; // 无 Key 类无换 Key 语义
             c.accounts.push_back(std::move(a));
         }
     } else {
-        // v1 迁移：show_* → card_visible（旧"常驻条开关" closest 语义）、cred_rev_* → 各账户
+        // v1 迁移：show_* → card_visible + hud_pinned（旧"常驻条开关"语义）、cred_rev_* → 各账户
         struct Leg { AccountType type; const char *show_key, *rev_key; const char* id; };
         const Leg legs[4] = {
             {AccountType::Kimi, "show_kimi", "cred_rev_kimi", "kimi"},
@@ -294,6 +341,7 @@ bool ConfigIo::Load(const std::string& text, AppConfig& c) {
             a.alias = ProviderDefaultAlias(lg.type);
             a.enabled = true;
             a.card_visible = d.Find(lg.show_key).AsBool(true);
+            a.hud_pinned = a.card_visible;
             if (lg.rev_key) root->Find(lg.rev_key).AsInt(a.cred_rev);
             if (lg.type == AccountType::Codex) a.cred_rev = 1;
             c.accounts.push_back(std::move(a));
@@ -408,12 +456,16 @@ bool SaveSecrets(const std::vector<AccountConfig>& accounts,
 // ---------- cache ----------
 bool LoadCache(CacheData& c) {
     std::string text;
-    if (!ReadAll(GetCachePath(), text)) return false;
+    return ReadAll(GetCachePath(), text) && CacheJson::Parse(text, c);
+}
+
+bool CacheJson::Parse(std::string_view text, CacheData& c) {
     auto root = JsonParse(text);
     if (!root || !root->IsObject()) return false;
-    root->Find("saved_at_utc").AsInt(c.saved_at_utc);
     const JsonValue& accs = root->Find("accounts");
     if (!accs.IsArray()) return false; // v1 旧缓存格式：直接废弃（重新查询即可）
+    CacheData parsed;
+    root->Find("saved_at_utc").AsInt(parsed.saved_at_utc);
     bool any = false;
     for (const auto& ja : accs.AsArray()) {
         ProviderSnapshot s;
@@ -421,12 +473,27 @@ bool LoadCache(CacheData& c) {
         s.from_cache = true;
         // 先取布尔再 move：push_back(move) 后 s 处于 moved-from 状态，读其字段值未指定
         bool has_ts = s.last_success_at_utc > 0;
-        c.items.push_back(std::move(s));
+        parsed.items.push_back(std::move(s));
         any = any || has_ts;
     }
-    return any;
+    for (const auto& [id, value] : root->Find("aihot_notified").AsObject()) {
+        int64_t expires = 0;
+        if (!id.empty() && value.AsInt(expires) && expires > 0) {
+            parsed.aihot_notified.emplace(id, expires);
+        }
+    }
+    for (const auto& entry : root->Find("aihot_pending").AsArray()) {
+        AihotPendingNotice notice{entry.Find("key").AsString(), entry.Find("title").AsString(),
+                                  entry.Find("body").AsString()};
+        if (!notice.key.empty() && !notice.title.empty() && !notice.body.empty()) {
+            parsed.aihot_pending.push_back(std::move(notice));
+        }
+    }
+    c = std::move(parsed);
+    return any || !c.aihot_notified.empty() || !c.aihot_pending.empty();
 }
-bool SaveCache(const CacheData& c) {
+
+std::string CacheJson::Dump(const CacheData& c) {
     std::string s = "{\"saved_at_utc\":" + std::to_string(c.saved_at_utc) + ",";
     s += "\"accounts\":[";
     bool first = true;
@@ -437,7 +504,34 @@ bool SaveCache(const CacheData& c) {
         s += "{\"account_id\":" + JStr(it.account_id) + ",";
         s += "\"snapshot\":" + JStr(SnapshotJson::Dump(it)) + "}";
     }
-    s += "]}";
+    s += ']';
+    if (!c.aihot_notified.empty()) {
+        s += ",\"aihot_notified\":{";
+        first = true;
+        for (const auto& [id, expires] : c.aihot_notified) {
+            if (!first) s += ',';
+            first = false;
+            s += JStr(id) + ':' + std::to_string(expires);
+        }
+        s += '}';
+    }
+    if (!c.aihot_pending.empty()) {
+        s += ",\"aihot_pending\":[";
+        first = true;
+        for (const auto& notice : c.aihot_pending) {
+            if (!first) s += ',';
+            first = false;
+            s += "{\"key\":" + JStr(notice.key) + ",\"title\":" + JStr(notice.title) +
+                 ",\"body\":" + JStr(notice.body) + '}';
+        }
+        s += ']';
+    }
+    s += '}';
+    return s;
+}
+
+bool SaveCache(const CacheData& c) {
+    const auto s = CacheJson::Dump(c);
     return AtomicWrite(GetCachePath(), s.data(), s.size());
 }
 

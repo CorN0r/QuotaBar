@@ -32,21 +32,28 @@ void SetLayoutDpi(HWND wnd) {
 }
 
 HFONT g_edit_mono = nullptr; // 输入框字体：等宽（Key/数值）
+static HFONT g_edit_ui = nullptr; // 别名输入框使用界面字体
 int g_edit_font_dpi = 0;
 void RefreshEditFonts() {
-    if (g_edit_font_dpi == g_layout_dpi && g_edit_mono) return;
+    if (g_edit_font_dpi == g_layout_dpi && g_edit_mono && g_edit_ui) return;
     if (g_edit_mono) DeleteObject(g_edit_mono);
+    if (g_edit_ui) DeleteObject(g_edit_ui);
     int h = -MulDiv(10, g_layout_dpi, 72);
-    g_edit_mono = CreateFontW(h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-                              theme::kFontMono);
+    const auto make_font = [h](const wchar_t* face) {
+        return CreateFontW(h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                           CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+    };
+    g_edit_mono = make_font(theme::kFontMono);
+    g_edit_ui = make_font(theme::UiFontFamily());
     g_edit_font_dpi = g_layout_dpi;
 }
 void ApplyEditFonts(HWND root) {
     RefreshEditFonts();
     EnumChildWindows(root, [](HWND h, LPARAM) -> BOOL {
-        SendMessageW(h, WM_SETFONT, (LPARAM)g_edit_mono, TRUE);
+        int id = GetDlgCtrlID(h);
+        HFONT font = (id == kEditAddAlias || id == kEditInspAlias) ? g_edit_ui : g_edit_mono;
+        SendMessageW(h, WM_SETFONT, (LPARAM)font, TRUE);
         return TRUE;
     }, 0);
 }
@@ -144,11 +151,10 @@ void RowDown(int& y, int h, int gap) {
 
 
 
-// 额度页动态输入框 id（别名/Key；CM_CTLCOLOREDIT/EN 通知分派用）
+// 额度页与右侧检查器抽屉输入框 id（别名/Key；WM_CTLCOLOREDIT/EN 通知分派用）
 bool IsQuotaEditId(int id) {
     return id == kEditAddAlias || id == kEditAddKey ||
-           (id >= kEditAccAlias0 && id < kEditAccAlias0 + kAccMaxCount) ||
-           (id >= kEditAccKey0 && id < kEditAccKey0 + kAccMaxCount);
+           id == kEditInspAlias || id == kEditInspKey;
 }
 
 std::vector<PageLink> g_links;
@@ -191,7 +197,6 @@ QuotaUi g_q;
 
 // ---- 动作回显（第十一轮）：单槽消息 + 定时器过期；绘制在 PaintEchoPill ----
 EchoState g_echo;
-SaveFbState g_save_fb;
 static void EchoArmTimer(HWND w) {
     // 200ms 粒度轮询到期（回显窗口极短、极少并发，开销可忽略；全部过期后停表）
     if (w) SetTimer(w, kTimerEcho, 200, nullptr);
@@ -201,12 +206,6 @@ void UiEcho(HWND w, int kind, const wchar_t* text) {
     g_echo.text = text;
     g_echo.kind = kind;
     g_echo.until = NowMono() + (kind == kEchoErr ? 3200 : 2400); // 失败多留 0.8s 阅读
-    EchoArmTimer(w);
-    InvalidateRect(w, nullptr, FALSE);
-}
-void UiSaveFeedback(HWND w, bool ok) {
-    g_save_fb.kind = ok ? 1 : 2;
-    g_save_fb.until = NowMono() + 2200;
     EchoArmTimer(w);
     InvalidateRect(w, nullptr, FALSE);
 }
@@ -253,7 +252,7 @@ void DrawBtn(HDC hdc, const RECT& rc, const wchar_t* label, int icon, const BtnS
     }
     if (label && *label) {
         RECT tr{text_x, rc.top, rc.right - pad, rc.bottom};
-        Txt(hdc, tr, label, text_size, semibold, st.fg);
+        Txt(hdc, tr, label, text_size, semibold, st.fg, icon == IcNone ? 1 : 0);
     }
     AddHit(rc, id);
 }

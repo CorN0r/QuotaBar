@@ -8,7 +8,7 @@ QuotaBar:Windows 11 x64 单进程额度常驻显示小工具（多账户卡片�
 
 ```bat
 build.bat                                    :: 主构建(需 VS2022 BuildTools 的 MSVC,无 CMake 也可)
-D:\Zcode\QuotaBar\build\QuotaBar.exe --selftest   :: 合成自测(343 项,不访问网络、不读写数据目录)
+D:\Zcode\QuotaBar\build\QuotaBar.exe --selftest   :: 合成自测(462 项,不访问网络、不读写数据目录)
 :: 结果:退出码 0=全过;结果追加写 build\selftest.txt(仅真实控制台才打印到屏幕)——文件是 APPEND 语义
 cmake -B build-cmake -G "Visual Studio 17 2022" -A x64   :: 备选构建
 ```
@@ -17,6 +17,10 @@ cmake -B build-cmake -G "Visual Studio 17 2022" -A x64   :: 备选构建
 assets/quota_bar.rc 的 APP_VER_S):构建 → 自测门禁 → 产 dist\QuotaBar-vX.Y.Z-x64.zip
 (exe+README+RELEASE-NOTES+LICENSE);发布结论回写 README/RELEASE-NOTES。性能采样用后台脚本 60s×N 记录
 WorkingSet/PrivateMemory/CPU,结论回写 RELEASE-NOTES。
+
+发版(2026-12-05 起双平台):GitHub 与 GitCode 镜像(`CorN0r/QuotaBar`,本地远程名 `gitcode`)各发一份。
+tag 打在 `main` 可达的发版提交上;GitHub 用 `gh release`,GitCode 用已登录的 `gitcode` CLI
+(`release create` / `release upload`)。同一个 zip 传两边,步骤与坑见文末「2026-12-05」条。
 
 - 源文件全部 UTF-8 无 BOM,编译带 `/utf-8`;**`build.bat` 必须是 GBK + CRLF 编码**(cmd.exe 解析中文注释),不要重新存为 UTF-8,否则整批命令乱码报废。**禁止用 sed/任何文本工具改 build.bat**(2026-09-18 实测事故:MSYS2 sed -i 即使零命中也会把 GBK 中文替换成 `?`、CRLF 吞成 LF,cmd 逐行吞行首字符整批报废)——改它只用 Python 二进制读写或 GBK 感知编辑器。
 - **重新构建前先杀掉运行中的 `QuotaBar.exe`**(单实例持有 exe,直接 LNK1104)。
@@ -102,7 +106,7 @@ scheduler(定时器/退避/频率限制) ──→ http_client(WinHTTP 异步) �
 - **标题栏图标与头像(2026-09-13)**:标题栏左上角用 `DrawAppIcon` = **应用图标本体**(`LoadImageW` 按 DPI 取 IDI_QUOTABAR,失败退回手绘 `DrawLogo`)——手绘 logo 与 ico 是两套设计,曾造成"左上角和 APP 图标不一样";右上角纯装饰头像已删除(无功能,删前无命中注册)。新增窗口级图标资源引用时注意 `DestroyIcon` 与 DPI 变化重建。
 - **小窗紧凑变体(2026-09-13)**:最小窗口 **960×760**(内容总高决定最小尺寸下限,改前先算各页内容高)。原账户设置页 `ComputeAcc` compact 分支已随页面删除;显示设置按 leftover 阶梯降级(快捷键行/沙盒——沙盒已删,降级只剩快捷键行);「自启动/清除数据」合并行用勾选 chip。
 - **主窗口排版密度规范(2026-09-13 流式重构)**:页内纵向布局走 `RowDown` 流式游标(行高 kRowH=40/行距 kRowGap=8/分区 kSecGap=16,DIP);卡片高度随内容收缩、页脚行并入内容流,禁止"内容在上+页脚钉卡底"式布局(网格拉伸时中间留大面积死区);辅助文字最低 12px(废除 11px);不适用/未开启的设置**条件隐藏或渐进展开**(阈值行随预警开关显隐,Relayout 同步 ShowWindow/EnableWindow),不得整块压暗占位。
-- **等宽字体(Measure/Draw 不一致)**:Cascadia Mono 无 CJK 字形,MeasureString 与 DrawString 的 fallback 宽度不同 → chip 截断;且字体缺字形 ≠ 报错。**含 CJK 的文本一律默认 Segoe UI**,mono 仅用于纯 ASCII(时间戳/数值/URL)。
+- **等宽字体(Measure/Draw 不一致)**:Cascadia Mono 无 CJK 字形,MeasureString 与 DrawString 的 fallback 宽度不同 → chip 截断;且字体缺字形 ≠ 报错。**含 CJK 的文本使用默认界面字体**（优先 HarmonyOS Sans SC，其次 Microsoft YaHei UI、Segoe UI）,mono 仅用于纯 ASCII(时间戳/数值/URL)。
 - **按值返回 wstring 的 c_str() 悬垂**:`std::wstring f(){static s;...}` 按值返回的临时在语句结束析构,`f().c_str()` 存进数组即悬垂(实测"宿主环境适配"乱码)。先存局部变量再取 c_str()。
 - **up 激活不依赖 down**:主窗口自绘控件的 WM_LBUTTONUP 按 `HitAt(pt)` 命中直接触发(不要求等于 down 的控件),shot_pages.ps1 等自动化仅 Post WM_LBUTTONUP 即可切换页面/触发按钮;按压视觉(down 高亮、拖离取消)与激活判定解耦。shot_pages.ps1 的导航坐标按 1000×780 客户区比例(x=112/1000, y=(110+40i)/780)。
 - **主窗口点击无响应两坑(2026-09-13 实测修复)**:①`HandleAction` 的链接分支 `if (id >= kWLink0)` **必须带上界**(`id - kWLink0 < (int)g_links.size()`)——kWLink0 之后的 id 全是页面控件,无上界时被当链接吞掉,表现为"所有页面按钮点了没反应"(导航 id 5..8、复制全部 id 9 在 kWLink0=11 之前所以幸存,极具迷惑性);②`WM_NCHITTEST` 的 pt 是**屏幕坐标**,`HitAt` 用客户区坐标,判 HTCAPTION 前必须 `ScreenToClient` 转换,否则整个标题栏(含刷新/最小化/关闭)变成拖拽区。排查"点击无响应"先用日志在 WM_LBUTTONDOWN/UP 打 pt+id:down/up 都有 id 且 up 后无动作=分发吞了;没有 down=命中测试判了非客户区。
@@ -121,6 +125,7 @@ scheduler(定时器/退避/频率限制) ──→ http_client(WinHTTP 异步) �
 - **双主题(F1)**:theme.hpp 全部颜色 token 是 **inline 运行时变量**(`constexpr` 已废)——`theme::SetUiTheme(dark)` 填充整套并递增 `UiThemeGen()`;任何**按主题缓存的 GDI 资源**(输入框底刷等 static HBRUSH)必须按 `UiThemeGen()` 判定重建(实测 theme.cpp `ThemedSolidBrush`/tray_ui `ThemeInputBrush` 两处),否则切换主题后残留旧色。系统切换经 WM_THEMECHANGE/ImmersiveColorSet → `ApplySystemTheme_()`。**2026-09-16 起支持手动切换**:`cfg_.ui_theme`(0=跟随系统 1=深色 2=浅色,config.json 根级键,storage Dump/Load 同步),显示设置页「主题」三段行(常驻显示分区内、模式行之下,任何模式都可见)点击即 `App::SetUiThemeMode`(即选即生效+落盘);`ApplySystemTheme_` 按 ui_theme 决定深浅,手动覆盖时系统主题变化不再倒戈。**EDIT 子控件只在自身失效时才重发 WM_CTLCOLOR* 查背景刷——主题切换后必须 `EnumChildWindows` 逐个 InvalidateRect,否则输入框残留旧主题底色(实测)**。浅色调色板为 Material3 亮色映射;**勿在徽章/文字上用 kSPrimaryFix 作前景色**(浅色主题下不可读,实测 GLM 徽章 G 改 kSPrimary)。带 capture 的 lambda 不能转 WNDENUMPROC(ModernizeDialog 实测),捕获less + 内部调 UiIsDark()。
 - **卡片拖拽排序(F3)**:三个实测坑——①**ReleaseCapture 竞态第二例**:WM_LBUTTONUP 里先 ReleaseCapture 再读 `g_drag_from` 永远拿到 -1(同步派发 WM_CAPTURECHANGED 清零,与滑杆落盘同款),必须先快照;②`ComputeDragTarget` 的 pt 与 `QuotaLayout` 矩形**同为物理像素**(ComputeQuota 全程 LS 换算),不要再除 DPI 转换(双重转换曾使 GLM 落点从 slot2 漂到 slot0);③落位判据=其余卡片中线,同卡行内再按水平中线分左右,拖到内容区空白=移到末位。落位后 `MoveAccountOrder`(内含 secrets 对位重写,见关键不变量)+ `RebuildPage()`(可见序变=动态 id/输入框全重建)。
 - **CUA 真机点击 Bring-to-front**:主窗口被宿主应用全屏覆盖时,`SetForegroundWindow`/`SwitchToThisWindow`/`AttachThreadInput`/HWND_TOPMOST(从 PowerShell)都会被前台锁或 z 序压住——**正路是 computer-use 的 `open_application(app:{pid,name:窗口标题}, activate:true)`**(实名校验用窗口标题"QuotaBar — 额度详情"而非进程名);前台后真实点击链路(down/up/drag/TrackPopupMenu)全部可测。`tools/show_main.ps1` 可从托盘态唤醒主窗口。
+- **README 截图重拍(2026-12-03)**:`PrintWindow(flags=2)` 对新界面(含 DComp 的快览浮层)可直接用,画面新鲜;脚本归档在 `experiments/ui_shots/readme_shots.ps1`(枚举 / 截图 / 区域 / 点击 / 滚轮 / 移动)、`readme_stitch.ps1`、`readme_crop.ps1`,注释只写 ASCII。要点:主窗口类 `QuotaBarDetailWnd`(自定义框架,窗口矩形=客户区),导航 / 按钮是自绘命中区,`WM_LBUTTONUP` 按客户区像素坐标派发(200% 下 1 DIP=2px);显示页内容高过窗口(窗口高被最大跟踪尺寸钳在约 2110px),用 `WM_MOUSEWHEEL`(每格 128px)滚到底再与首屏按行匹配拼接(页头固定,偏移取行差=0 的那一档);嵌入条是 `Shell_TrayWnd` 的子窗口 `QuotaBarSlotWnd`,向它投 `WM_LBUTTONUP` 即切换 `QuotaBarFlyoutWnd`(会抢前台),截完再投一次收起;任务栏局部用 `CopyFromScreen`。**PowerShell 变量名不分大小写**:`$h` 会覆盖参数 `$H`、`$y` 覆盖 `$Y`(这次各踩一次:窗口高度被传成了句柄值)。6 张图:`overview` / `embedded-taskbar` / `quick-peek` / `account-inspector` / `reset-monitor` / `display-settings`,均无密钥;检查器用 Codex(免密源)拍;截图头部的版本号是当时的 exe 版本,发版后如在意可顺手重拍。
 - **PrintWindow 截图坑(2026-09-13)**:对自绘双缓冲+自定义框架窗口,无 `SetProcessDPIAware()` 的 PowerShell 进程读 `GetWindowRect` 是 **96 DPI 虚拟化坐标**(2026 实宽读成 1013),PrintWindow 又把真实表面渲染进小位图——表现为"布局被裁掉一半/尺寸对不上"的假象;截图像素可疑时先查脚本 DPI 感知。PrintWindow(flags=0→WM_PRINT) 同步走 `PaintDetail` 时内容是新鲜的,但 flags=2 等 DWM 路径可能给陈旧表面(数据时间戳一眼可辨)。**posted(合成的) WM_MOUSEMOVE 会立即触发系统 WM_MOUSELEAVE**(真实光标不在窗口内),`g_hover` 被马上清零——合成悬停永远验证不了 hover 视觉,真机鼠标才是有效验证(CUA mouse_move 或用户肉眼)。自动化脚本(.ps1)注释只写 ASCII:无 BOM 时 PowerShell 按 ANSI(GBK) 解析,中文注释尾字节会吞掉下一行行首字符。**改 config.json 用 Python 无 BOM 写**:PowerShell 5 的 `Set-Content -Encoding UTF8` 会带 BOM(`EF BB BF`),应用 JSON 解析失败→静默回退默认配置(mode=Docked/slot=0/cred_rev=0)并落盘,表现为"改了配置没生效";核对 config.json 是否被意外重置先查 BOM。
 
 ## 2026-09-18 四专家检视与安全重构（178→187 项自测全绿）
@@ -453,3 +458,122 @@ v1.3.0 发版后跟进的小修,不单独发版:
   四家远端用旧值/新值各做一次**无凭证**对照请求,结果逐家一致（都不按请求头版本区别对待）。
 - **用二进制字面量扫描验证"旧字符串已消失"不可靠**:链接器会合并字符串,且自测用例的名字/
   旧值断言本身就把 `QuotaBar/1.0.0` 带进 exe。要确认只能回到源码层面 grep。
+
+## 2026-12-03 12 月在途功能落地说明（343→442 项自测全绿）
+
+本条由后续会话通读代码后补记,不是作者当时的笔记。下列功能在 2026-11-28 → 12-02 陆续实现,
+分轮做了隔离构建 + 自测 + 冒烟（`build\aihot-{qa,reminder,confirm,popup-redesign}`）,但当时
+没有留下工程笔记,RELEASE-NOTES / README 也只写到 AIHOT 两条。2026-12-03 补齐了发行说明与
+README,并把全部在途改动提交。
+
+- **新增模块**（职责取自各文件头注释）:
+  - `flyout_layout` / `flyout_wnd`:「Quick Peek 快览浮层」——锚定在任务栏嵌入条 / 托盘上方
+    弹出的无边框浮窗;布局层零 HWND,selftest 直接覆盖。托盘左键、嵌入条左键、`Alt+Q` 热键
+    三路都是 Toggle;失焦 / Esc 收起;401 时在浮层里内联修 Key。
+  - `inspector_drawer`:右侧滑出式账户检查器（340 DIP）,取代卡片内联手风琴设置表单与卡内
+    常驻趋势带;趋势图直接读 `UsageHistory`（`DetailCard::spark/eta_text/has_trend` 仍在
+    计算但已无 UI 消费）。
+  - `aihot` + `reset_page`:AIHOT 平台重置订阅（Codex / Antigravity / Claude / Grok Bot,
+    `aihot.news` 公开接口,不带凭证）及其「重置监控」页。调度在 `Scheduler::RunAihotDue`:
+    首次打开该页或开启预告提醒后每 10 分钟一次;HTTP 566/567 是它的小时限额。
+  - `AccountScope`（config.hpp）:监控范围三态 Pinned / PanelOnly / Paused,取代「显隐 + 启停」
+    双控;落盘键 `hud_pinned`,`card_visible` 仅作往返兼容,运行时不再参与过滤。
+- **本文件里因此过时的条目**（原文未改,引用前先对照代码）:
+  - 架构表的模块清单没有上述模块;`http_client` 行写的「总期限 10s / ≤64 KiB / 不支持自动
+    解压」现为 15s 阶段 + 25s 总期限、按请求的 `max_body_bytes`、可选 gzip + ETag/304。
+  - 「托盘左键 toggle 语义」:左键现在是开关快览浮层,双击才打开主窗口（`CmdOpenQuota`）。
+  - 「账户卡片墙」「额度页动态 id 空间」里的启用 / 显隐双开关与「设置 ▾」展开区已删,设置与
+    趋势都在检查器里;`SetAccountEnabled` / `SetAccountVisible` / `CmdToggleDetail` 已无调用者。
+  - 「提醒体系(B)」的 `last_pct/last_reset` 单窗口启发式已被 `notify.cpp` 的逐窗口跟踪取代;
+    `reset_reminder` 不再受低额预警总开关控制。
+  - 「显示设置合并页」的分区与控件已随重做变化（现为 实时预览与密度预设 / 外观与主题 /
+    位置定位 / 刷新与提醒 / 启动与数据;位置改为原地拖动定位）。
+- **顺带核实并处理**:`aihot.cpp` 原先在请求头里显式写 `User-Agent: aihot-api/2.0.0`,覆盖了
+  会话级的 `HttpUserAgent()`。2026-12-03 查明:这是把 AIHOT 给**智能体临时脚本**的约定
+  （`aihot.news/api/v1/agent`「要写程序做定时同步……User-Agent 用 aihot-api/2.0.0」）带进了产品
+  代码——它的 OpenAPI（`aihot.news/openapi-v1.json`）规定的是 "Keep the client's normal
+  User-Agent",全文没有 `aihot-api` 一串;接口也不按 UA 门控（QuotaBar/1.3.0、aihot-api/2.0.0、
+  curl、浏览器四种 UA 均 200 且字节数一致,只要求 `Accept-Encoding: gzip`）。已删,沿用
+  `QuotaBar/<版本>`,`TestAihotResetFeed` 断言 extra_headers 里不再有 User-Agent。
+  AIHOT 的限额（同 /agent 与 OpenAPI 所载）:同 IP 每分钟约 60 次、每小时 150 次（接口 + RSS +
+  文章合计,超出封 1 小时即 566/567）;QuotaBar 每源 10 分钟、最多 4 源 ≈ 24 次/小时,余量很大。
+  仍未处理:`taskbar_slot.hpp` / `tray_ui.hpp` 的文件头注释仍描述旧行为。
+
+## 2026-12-03（二）GLM：HTTP 200 信封里的业务失败不再停机（442→455 项自测全绿）
+
+- **事故**:2026-12-02 16:55,GLM 监控端点在 HTTP 200 里回了一个 69 字节的 `success:false`
+  错误包。`ParseGlmResponse` 把一切信封失败判为 `protocol_error`,调度器据此 `stopped=true`,
+  该卡片从此不再自动查询,直到次日人工刷新——停摆 23 小时。同 Key 复现完全正常,此前 759 次
+  请求里只出现过这一次。
+- **根因**:把「服务端业务失败」和「响应结构不兼容」混成一类。前者该退避重试,后者才该停机
+  等人。日志又只留正文前 8 字节（错误包与成功包同为 `{"code":` 开头）,事后查不出服务端
+  到底返回了什么。
+- **修法**:解析器带出 `ParseResult::failure`（`ServerAuth` / `ServerTransient`）与
+  `server_code` / `server_msg`;调度器在进 `switch` 之前把信封失败折算成等价的 HTTP 状态
+  （鉴权类 → 401,其余 → 503）,复用既有的停机 / 退避分支——策略仍只定义一处。新增
+  `FetchStatus::ServerError`（追加在枚举末尾,按名落盘 `server_error`）,状态章「服务端异常」,
+  不再和网络故障共用「网络异常」;HTTP 5xx 同样归它。
+- **鉴权族的判定依据**:官方错误码表（docs.bigmodel.cn/cn/faq/api-code）把 1000/1001/1003/
+  1005 记为 401;同一端点的对照请求实测伪造 Key → 1000、不带 Authorization → 1001。实现按
+  1000–1009 整段加 401/403 判为鉴权,其余一律瞬态——判错的方向是"多重试几次",而不是
+  "停机等人"。
+- **服务端文案进日志的护栏**:`SanitizeServerText` 去控制字符（日志按行落盘）、按 UTF-8 边界
+  截断到 200 字节;`EnvelopeFailureDetail` 再按当前 Key 抹除,拼成 `code=… 文案` 后才写日志
+  和快照 `error_text`（后者随 cache.json 落盘）。
+- **排查手段**:直接复现请求最省事。`secrets.dat` 是 `QBARSEC2`（按 `config.accounts` 序
+  逐段）,用 DPAPI CurrentUser 解密目标账户那一段,只在内存里用、只发往该平台。
+  `experiments/glm_probe/probe_usage.ps1` 直接可用（2026-12-03 起支持 `QBARSEC2`:按
+  `config.json` 账户序取第一个 GLM 账户那一段;`-DryRun` 只定位并解密、不发请求;`-OutFile`
+  另起输出名——默认文件名会覆盖 2026-09-12 的锁定样本）。
+- **验证**:真 Key / 伪造 Key / 不带 Authorization 三种对照请求;自测 +13 项（信封分类、数字串
+  code、文案整形、调度分流与退避递增、密钥抹除、HTTP 5xx 归类、状态往返与卡片文案）。
+
+## 2026-12-03（三）续航赛跑条：两窗取危急、兜底分级、拟合不跨重置（455→462 项自测全绿）
+
+- **现象**:Antigravity 周窗口只剩 20%、还有 4 天多才重置,卡片赛跑条却写「消耗略快于周期进度」
+  （蓝色）。用户在发版前发现,发版因此暂停（1.4.0 的包当时已打好:版本号与发行说明的改动已
+  还原、zip 已删,待用户确认后再发）。
+- **原因**（`state.cpp` `FillCardRunway` / `ComputeRunwayVerdict`）:①条只评估 5h 主窗口,仅当它
+  没数据才退到周窗口——周窗口再危急也不体现;②速率 `EstimateDepletion` 取近 2h 样本做线性
+  回归,刚重置时样本从 35% 上跳到 99%,斜率为正 → 估不出 ETA;③无 ETA 走兜底,只比较
+  「剩余% ≥ 剩余时间%」,99 < 99.3 的舍入差就判"略快",且这一句不分轻重。
+- **修法**:`FillCardRunway` 两窗都评估,`RunwayUrgency` 取更危急的一个（None 0 / PaceHealthy、
+  Safe 1 / AheadOfPace 2 / Tight 3 / WillDeplete 4;同档保留 5h 主窗口,观感不变）。
+  `ComputeRunwayVerdict` 兜底分支:容差 `kPaceTolerancePt`=3 个百分点;pace = 已用进度 ÷ 已过
+  时间,≤1.5 略快、≤2.5 明显快（新增枚举值 `RunwayVerdict::AheadOfPace`,琥珀）、再往上按周期
+  均速外推给「预计提前 X 耗尽」（`margin_sec` 同口径）。`EstimateDepletion` 加 `since_utc`
+  参数,调用方传窗口起点（下次重置 - 时长）,拟合不跨重置点。
+- **判读口径**:条上填充=剩余额度%,白色刻度=距重置剩余时间占比;顶栏「N 项临近耗尽」计的是
+  WillDeplete + Tight,AheadOfPace 不计。修后真机:同一张卡显示红色「预计提前 4天11小时 耗尽」。
+- **未做**:周窗口的速率拟合仍用 2h 跨度（突发消耗时 ETA 偏敏感）。（README 截图里修前的赛跑条
+  已于 2026-12-05 随 1.4.0 定稿重拍,见该日条目。）
+- 自测 +7 项（容差、三档分级、跨重置拟合、两窗取危急、同档保留主窗口）。
+
+## 2026-12-05 发版 1.4.0 与 GitCode 镜像
+
+- **GitCode 镜像**:`https://gitcode.com/CorN0r/QuotaBar`(公开,与 GitHub 同为 MIT),本地远程名
+  `gitcode`。本机 `gitcode` 命令是 npm 全局的 `atomgit-cli`,已登录 CorN0r(令牌在 CLI 自己的 config
+  里,`gitcode auth status` 可查);`git push gitcode` 走 Git 凭据管理器里 gitcode.com 的已存凭据。
+  `gitcode repo create <name> --public` 会在 `main` 上自动生成一笔只含占位 README 的「Initial commit」,
+  首次推送要带 `--force-with-lease=refs/heads/main:<那笔提交>` 把它换掉,之后都是普通快进推送。
+- **双平台发版顺序**:发版提交(版本资源 + RELEASE-NOTES + 截图)留在功能分支并推送 →
+  `gh pr merge <n> --merge`(与 PR #1/#2 同为 merge commit,不 squash)→ 轻量 tag 打在发版提交上 →
+  `gh release create <tag> <zip> --title "vX.Y.Z — 主题" --notes-file <正文>` →
+  `git push gitcode main <tag>` → `gitcode release create <tag> -R CorN0r/QuotaBar --title … --notes-file …`
+  → `gitcode release upload <tag> <zip> -R CorN0r/QuotaBar`。两边的 Release 正文取 RELEASE-NOTES 对应
+  小节(去掉二级标题,下接下载行与 SHA-256),zip 是同一个文件。
+- **打包前先定稿 RELEASE-NOTES**:`make_release.py` 把工作区的 README.md / RELEASE-NOTES.md 原样打进
+  zip,构建之后再改文字就得重新出包。
+- **README 截图重拍补记**(六张尺寸与 12-03 版逐一相同):主窗口先 `readme_shots.ps1 -Action move`
+  拉高再截——overview / reset-monitor 用 1700 高 + `-AutoBottom 48`;display-settings 拉到最大高
+  2110 截首屏、滚轮 40 格到底截第二帧,`readme_stitch.ps1` 默认参数得 offset 882 / 行差 0,再
+  `-AutoBottom 56`;account-inspector 用 1800 高的帧裁前 1530 行(原图在底部按钮上方裁断);
+  quick-peek 是浮层窗口本身(768×820);embedded-taskbar 是任务栏整高 96px、嵌入条两侧各留 4px。
+  点击坐标(200%,客户区像素):导航 额度看板 (673,48) / 重置监控 (907,48) / 显示与系统 (1114,48);
+  点卡片副标题 (322,332) 打开检查器。
+- **锁屏下只有 PrintWindow 可用**:工作站锁屏时 `CopyFromScreen` 得到全黑(日志出现「锁屏：暂停自动查询」
+  即可判定),而 `PrintWindow(flags=2)` 对主窗口、快览浮层照常出图。任务栏条改为
+  `PrintWindow(Shell_TrayWnd, flags=2)` 渲染整条任务栏后裁剪,锁屏下同样可用。嵌入条是
+  `Shell_TrayWnd` 的子窗口,`EnumWindows` 枚举不到(归档脚本按进程找顶层窗口,够不着它),要用
+  `FindWindowExW(Shell_TrayWnd, …, L"QuotaBarSlotWnd", …)`;快览浮层的开与收都是向它投
+  `WM_LBUTTONUP`。开浮层→截图→收起放在同一个进程里做,免得中途失焦收起。

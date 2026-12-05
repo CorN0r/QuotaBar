@@ -10,6 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "aihot.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -39,6 +40,7 @@ struct ISchedulerHost {
     // 其余类型返回空 = 使用 ProviderRequestSpec.url 的固定地址
     virtual std::string GetEndpointBase(const AccountConfig& acc) = 0;
     virtual void OnSnapshotsChanged(bool cache_dirty) = 0; // UI 刷新 + 缓存合并
+    virtual void OnAihotMonitorChanged(const AihotResetSource&, const AihotResetFeed&) {}
     virtual void OnNotifyThreshold(const AccountConfig& acc) = 0;
     virtual bool IsShuttingDown() const = 0;
     virtual ~ISchedulerHost() = default;
@@ -46,6 +48,21 @@ struct ISchedulerHost {
 
 // 纯函数（selftest 复用）：连续失败次数 → 退避秒数（不含抖动）
 int64_t BackoffSeconds(int consecutive_failures);
+
+// 信封业务失败（HTTP 200 + success=false）的服务端明细："code=1000 身份验证失败。"。
+// secret 非空时把其在文案中的出现抹成 ***（该文本会进日志与快照）。纯函数,selftest 覆盖。
+struct ParseResult;
+std::string EnvelopeFailureDetail(const ParseResult& pr, const std::string& secret);
+
+// 重置边界补查状态（逐账户）：当已消耗窗口即将重置（reset_at_utc 在下一轮普通周期之前）
+// 时提前在重置后数秒补查；若已过重置时刻但仍耗尽(0%)，允许有限次短重查兜底服务端时钟漂移。
+struct ResetPollState {
+    int64_t watched_reset_utc = 0; // 当前跟踪的重置时间戳（UTC 秒）
+    int recheck_count = 0;         // 该时间戳过期后已执行的短重查次数
+};
+// 纯函数（selftest 复用）：计算成功快照后的下次自动轮询延迟（秒）
+int64_t ComputeNextPollDelaySec(const ProviderSnapshot& snap, int64_t now_utc,
+                                int64_t normal_interval_sec, ResetPollState& state);
 
 // 手动刷新单次触发结果（2026-09-19 第十一轮：刷新被拒不再静默，UI 汇总后回显）。
 // RequestManual 旧版所有拒绝路径 early-return void，点击「立即刷新」无反应时用户
@@ -89,6 +106,8 @@ public:
     void OnResume();
     void OnNetworkChange();       // 系统网络变化：允许提前重试一次
     void SetNetworkOnline(bool online); // 简化：与 OnNetworkChange 二选一使用
+    void StartAihotMonitor(); // 标记已打开重置监控，提醒关闭时也为页面刷新
+    const AihotResetFeeds& AihotFeeds() const { return aihot_feeds_; }
     int64_t NextDeadlineMs() const;      // 诊断用
 
 private:
@@ -100,6 +119,7 @@ private:
         int64_t last_manual_mono = 0;
         bool stopped = false;          // auth/protocol 错误停机（需用户干预）
         int64_t rate_limited_until_mono = 0;
+        ResetPollState reset_poll{};   // 重置边界及时补查状态
     };
     std::vector<ProviderSched> sched_; // 与 cfg.accounts 惰性同步（SyncAccounts）
     ISchedulerHost* host_ = nullptr;
@@ -108,6 +128,11 @@ private:
     bool locked_or_suspended_ = false;
     bool started_ = false;
     int64_t last_net_event_mono_ = 0;
+    AihotResetFeeds aihot_feeds_{};
+    bool aihot_view_opened_ = false;
+    size_t aihot_active_feed_ = 0;
+    int64_t aihot_request_id_ = 0;
+    int64_t aihot_earliest_fetch_mono_ = 0;
 
     ProviderSched* FindSched(const std::string& account_id);
     void SyncAccounts();           // 账户增删后对齐 sched_（新增继承干净状态；删除丢弃）
@@ -115,6 +140,10 @@ private:
     void ScheduleProvider(ProviderSched& s, int64_t at_mono);
     void RunDue(int64_t now_mono);
     void StartFetch(ProviderSched& s, const AccountConfig& acc, int64_t now_mono, bool manual);
+    void RunAihotDue(int64_t now_mono);
+    void FinishAihot(const HttpResponse& response, int64_t now_mono);
+    int64_t AihotDeadline() const;
+    int64_t NextDeadlineMono() const;
     void AfterResume();           // 解锁/恢复：到期补查（5–15s 随机延迟，合并事件）
     void RescheduleTimer();
     int64_t EffectiveIntervalSec() const;

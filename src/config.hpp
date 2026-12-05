@@ -15,6 +15,7 @@ enum class DisplayMode { Docked, Free, TrayOnly, Embed, Rings };
 
 struct DisplayConfig {
     DisplayMode mode = DisplayMode::Embed; // 默认=推荐项「嵌入任务栏」
+    DisplayMode last_hud_mode = DisplayMode::Embed; // 关掉常驻显示前记住的形态（嵌入/浮条/圆环）
     int free_pos_x_dip = 140;       // 浮条自由位置（DIP，主屏工作区坐标）
     int free_pos_y_dip = 60;
     bool bar_snap = false;          // 浮条吸附任务栏上缘右端（旧 Docked 行为；拖近自动吸附）
@@ -29,6 +30,7 @@ struct DisplayConfig {
     bool embed_show_names = true;   // 嵌入条名称行（关=单行只显示值，省一半高度）
     bool embed_show_windows = true; // 嵌入条窗口标签（"5h余"/"周余"；关=只显示数值）
     bool embed_brand_icons = false; // 原厂图标：嵌入条名称行与卡片/圆环徽章改用厂商图标（回落文字）
+    bool slot_interactive = true;   // 嵌入条响应悬停/点击快览（关闭=纯穿透）
 };
 
 struct QueryConfig {
@@ -36,12 +38,18 @@ struct QueryConfig {
     bool power_save = false;        // true → 900s
     bool pause = false;
     bool autostart = false;
+    bool hotkey_enabled = true;     // 全局快览快捷键（Alt+Q）
 };
 
 struct NotifyConfig {
-    bool enabled = false;           // 默认关闭
-    bool reset_reminder = true;     // 额度窗口重置恢复提醒（enabled 开启时生效）
-    int kimi_threshold_pct = 20;    // 全局默认：百分比窗口（Kimi/GLM）剩余 ≤ 该值提醒
+    bool enabled = false;           // 低额度预警开关（默认关闭）
+    bool reset_reminder = true;     // 额度窗口重置/耗尽恢复提醒（独立于低额预警，默认开启）
+    bool aihot_reset_reminder = false; // AIHOT 平台重置预告提醒
+    // 重置提醒触发范围（落盘契约）：0=全部已消耗窗口重置  1=仅低额(≤阈值)或耗尽(0%)  2=仅耗尽(0%)恢复
+    int reset_trigger = 0;
+    // 重置提醒弹窗方式（落盘契约）：0=Win11 系统通知  1=QuotaBar 独立置顶轻弹窗  2=普通系统通知+耗尽独立弹窗
+    int reset_popup_mode = 0;
+    int kimi_threshold_pct = 20;    // 全局默认：百分比窗口（Kimi/GLM/Antigravity）剩余 ≤ 该值提醒
     double deepseek_threshold_cny = 5.0; // 金额账户（DeepSeek 等）余额 ≤ 该值提醒
 };
 
@@ -51,14 +59,36 @@ struct NotifyConfig {
 enum class AccountType { Kimi, Codex, Glm, Deepseek, Antigravity };
 inline constexpr int kAccountTypeCount = 5; // 按类型索引的定长表用（provider_icons）
 
+// 账户监控范围单一三态（P0 重构：取代原「👁 显隐 + 开关启停」正交双控）：
+//   Pinned    = 后台轮询 + 常驻任务栏/浮件 + 面板主卡片
+//   PanelOnly = 后台轮询 + 仅面板/浮层可见（不占任务栏宽）
+//   Paused    = 停止轮询 + 收起至底部「已暂停」折叠条
+enum class AccountScope { Pinned, PanelOnly, Paused };
+
 struct AccountConfig {
     std::string id;              // 稳定路由键（cache/secrets/调度）；新建 = "acc<N>"，codex 固定 "codex"
     AccountType type = AccountType::Kimi;
     std::string alias;           // 显示别名（"某某某的 codex"）；空 = 平台默认名
-    bool enabled = true;         // 启用：参与查询 + 常驻条/圆环显示；停用后卡片置灰
-    bool card_visible = true;    // 卡片是否显示在额度详情页（隐藏后从「已隐藏」区找回）
+    bool enabled = true;         // 启用：参与查询；停用后收进底部「已暂停」区
+    bool card_visible = true;    // 兼容保留字段（v2 旧键往返与回滚保护）
+    bool hud_pinned = true;      // 是否钉在常驻任务栏/浮件（enabled=true 时生效）
     int64_t cred_rev = 0;        // 凭证版本（换 Key/删除递增，隔离旧结果）；codex 恒 1
     int alert_pct = 0;           // 低额预警阈值（百分比账户）：0=继承全局 1=关闭 5..95=自定义
+    double alert_cny = 0.0;      // 低额预警阈值（金额账户）：0=继承全局 <0=关闭 >0=自定义 ¥
+
+    AccountScope Scope() const {
+        if (!enabled) return AccountScope::Paused;
+        return hud_pinned ? AccountScope::Pinned : AccountScope::PanelOnly;
+    }
+    void SetScope(AccountScope s) {
+        if (s == AccountScope::Paused) {
+            enabled = false;
+        } else {
+            enabled = true;
+            hud_pinned = (s == AccountScope::Pinned);
+            card_visible = true;
+        }
+    }
 };
 
 struct AppConfig {

@@ -9,7 +9,8 @@
 //    额度端点;认证=API Key 且 Authorization 头【不带】Bearer 前缀。契约=glm-quota-limit
 //    @2026-09-12 真机锁定（探针样本 experiments/glm_probe/）:响应 data.limits[] 按 type 分派,
 //    CREDIT_LIMIT=带绝对点数+unit/number 窗口时长（(3,5)=5h、(6,1)=周）+毫秒 nextResetTime;
-//    TOKENS_LIMIT/TIME_LIMIT 为旧形态,保留兼容）
+//    TOKENS_LIMIT/TIME_LIMIT 为旧形态,保留兼容。错误也包在 HTTP 200 里:
+//    {code,msg,success:false}（2026-12-03 真机实测 1000/1001 鉴权失败;其余 code 按瞬态））
 //  - Antigravity: POST http://127.0.0.1:<httpPort>/exa.language_server_pb.LanguageServerService/
 //    RetrieveUserQuotaSummary（**本机 hub 的本地 RPC,不是 Google 端点**——认证/刷新由 hub 代劳,
 //    QuotaBar 全程不接触 OAuth 令牌）。hub 描述文件 ~/.gemini/<product>/daemon/hub_<port>.json =
@@ -23,7 +24,9 @@
 #pragma once
 #include "config.hpp" // AccountType（账户类型 → 适配器分派）
 #include "state.hpp"
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace qb {
@@ -68,6 +71,9 @@ wchar_t ProviderBadgeOf(AccountType t);         // K/C/G/D（品牌徽章字母�
 const char* ProviderConsoleUrl(AccountType t);  // 控制台 URL（ASCII）
 const char* ProviderDefaultAlias(AccountType t); // 默认别名（UTF-8）
 bool ProviderUsesApiKey(AccountType t);         // false=codex（免密直连 auth.json）
+// 剪贴板/粘贴 API Key 智能识别平台（纯函数，selftest 覆盖）：
+//   sk-kimi-... → Kimi；<id>.<secret>（智谱点分隔格式）→ GLM；其余 sk-... → DeepSeek。
+std::optional<AccountType> GuessProviderFromKey(std::string_view key);
 
 // local_base = 本机 hub 类 provider 的现场基址（"http://127.0.0.1:<port>",随 hub 重启变化,
 // 由调度器经宿主解析后传入）;其余类型忽略该参数,返回固定地址。
@@ -84,10 +90,21 @@ ProviderSnapshot MakeCodexTestSnapshot(int64_t now_utc);
 ProviderSnapshot MakeGlmTestSnapshot(int64_t now_utc);
 ProviderSnapshot MakeAntigravityTestSnapshot(int64_t now_utc);
 
+// 解析失败的性质（ok=false 时有意义）。结构问题沿用 protocol_error；Server* 是「HTTP 200 但
+// 信封是业务失败」——服务端把错误包在 200 里（GLM 监控端点的约定），调度器据此选停机或退避。
+enum class ParseFailure {
+    None,             // 未失败，或未分类（结构不兼容 → protocol_error）
+    ServerAuth,       // 服务端明确拒绝凭证：等价 HTTP 401，停机等用户改 Key
+    ServerTransient,  // 服务端其它业务失败（限流/内部错误等）：等价 HTTP 5xx，瞬态，退避重试
+};
+
 struct ParseResult {
     bool ok = false;               // 200 且 JSON 有效且顶层结构可识别
     bool protocol_error = false;   // 404/410/结构不兼容
+    ParseFailure failure = ParseFailure::None; // 信封业务失败的性质（protocol_error 时恒为 None）
     std::string error;             // 脱敏描述
+    std::string server_code;       // 信封业务失败：服务端错误码（数字或原文，已整形）
+    std::string server_msg;        // 信封业务失败：服务端文案（去控制字符、限长）
     std::string completeness = "unknown"; // full | partial | unknown
     std::vector<QuotaWindow> windows;
     std::vector<MoneyBalance> balances;

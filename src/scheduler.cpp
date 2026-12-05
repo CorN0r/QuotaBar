@@ -19,6 +19,79 @@ int64_t BackoffSeconds(int consecutive_failures) {
     return kTable[idx];
 }
 
+// 信封业务失败的服务端明细："code=1000 身份验证失败。"（无 code 只留文案,无文案只留 code）。
+// 解析器已去控制字符并限长;密钥非空时再抹一遍——网关理论上可能把收到的凭证回显进 msg,
+// 而这段文字会进日志和快照（error_text 随 cache.json 落盘）。
+std::string EnvelopeFailureDetail(const ParseResult& pr, const std::string& secret) {
+    std::string msg = pr.server_msg;
+    if (secret.size() >= 8) {
+        for (size_t pos = 0; (pos = msg.find(secret, pos)) != std::string::npos; pos += 3) {
+            msg.replace(pos, secret.size(), "***");
+        }
+    }
+    std::string out = pr.server_code.empty() ? std::string() : "code=" + pr.server_code;
+    if (!msg.empty()) {
+        if (!out.empty()) out.push_back(' ');
+        out += msg;
+    }
+    return out;
+}
+
+int64_t ComputeNextPollDelaySec(const ProviderSnapshot& snap, int64_t now_utc,
+                                int64_t normal_interval_sec, ResetPollState& state) {
+    if (normal_interval_sec < 15) normal_interval_sec = 15;
+    int64_t earliest_future = 0;
+    int64_t exhausted_overdue = 0;
+
+    for (const auto& w : snap.windows) {
+        if (w.availability != Availability::Known) continue;
+        if (!w.has_reset || w.reset_at_utc <= 0) continue;
+        if (w.remaining_percent < 0 || w.remaining_percent >= 100) continue;
+
+        if (w.reset_at_utc > now_utc) {
+            if (!earliest_future || w.reset_at_utc < earliest_future) {
+                earliest_future = w.reset_at_utc;
+            }
+        } else if (w.remaining_percent == 0 && !w.tiny_positive &&
+                   (now_utc - w.reset_at_utc) <= 300) {
+            // 重置时刻刚过去 ≤5 分钟但窗口仍报 0%（服务端时钟/缓存延迟）：有限次短重查
+            if (!exhausted_overdue || w.reset_at_utc < exhausted_overdue) {
+                exhausted_overdue = w.reset_at_utc;
+            }
+        }
+    }
+
+    if (exhausted_overdue > 0) {
+        if (state.watched_reset_utc != exhausted_overdue) {
+            state.watched_reset_utc = exhausted_overdue;
+            state.recheck_count = 0;
+        }
+        if (state.recheck_count < 3) {
+            static constexpr int64_t kOverdueRetrySec[3] = {30, 60, 120};
+            const int64_t d = kOverdueRetrySec[state.recheck_count++];
+            return std::min(d, normal_interval_sec);
+        }
+    }
+
+    if (earliest_future > 0) {
+        constexpr int64_t kResetGraceSec = 10;      // 重置时刻后留 10s 缓冲，防服务端尚未翻转
+        constexpr int64_t kMinResetPollGapSec = 15; // 最小轮询间隔护栏
+        const int64_t delta = earliest_future - now_utc;
+        const int64_t target = std::max(delta + kResetGraceSec, kMinResetPollGapSec);
+        if (earliest_future != state.watched_reset_utc) {
+            state.watched_reset_utc = earliest_future;
+            state.recheck_count = 0;
+        }
+        if (target < normal_interval_sec) {
+            return target;
+        }
+    } else if (exhausted_overdue == 0) {
+        state = ResetPollState{};
+    }
+
+    return normal_interval_sec;
+}
+
 namespace {
 constexpr int64_t kMs = 1000;
 // 本机 hub 类（antigravity）缺源/瞬态失败的重探周期：hub 随 Antigravity 启停,若走通用退避
@@ -80,6 +153,7 @@ void Scheduler::Start() {
     started_ = true;
     SyncAccounts();
     int64_t now = NowMono();
+    for (auto& feed : aihot_feeds_) feed.next_fetch_mono = now;
     for (size_t i = 0; i < host_->AccountCount(); ++i) {
         const AccountConfig& a = host_->AccountAt(i);
         if (!a.enabled) continue;
@@ -114,6 +188,59 @@ void Scheduler::RunDue(int64_t now_mono) {
         if (!s || !CanAutoFetch(*s, now_mono)) continue;
         if (now_mono >= s->next_fetch_mono) StartFetch(*s, a, now_mono, false);
     }
+    RunAihotDue(now_mono);
+}
+
+void Scheduler::StartAihotMonitor() {
+    if (aihot_view_opened_) return;
+    aihot_view_opened_ = true;
+    RescheduleTimer();
+}
+
+int64_t Scheduler::AihotDeadline() const {
+    if (!started_ || aihot_request_id_ || locked_or_suspended_ || host_->IsShuttingDown()) return 0;
+    const auto& cfg = host_->Cfg();
+    if (cfg.query.pause || (!aihot_view_opened_ && !cfg.notify.aihot_reset_reminder)) return 0;
+    int64_t due = aihot_feeds_.front().next_fetch_mono;
+    for (const auto& feed : aihot_feeds_) due = std::min(due, feed.next_fetch_mono);
+    return std::max(due, aihot_earliest_fetch_mono_);
+}
+
+void Scheduler::RunAihotDue(int64_t now_mono) {
+    const int64_t due = AihotDeadline();
+    if (!due || now_mono < due) return;
+    if (http_->InFlightCount() >= 2) {
+        aihot_earliest_fetch_mono_ = now_mono + kMs;
+        return;
+    }
+    for (size_t i = 0; i < aihot_feeds_.size(); ++i) {
+        auto& feed = aihot_feeds_[i];
+        if (now_mono < feed.next_fetch_mono) continue;
+        aihot_active_feed_ = i;
+        aihot_request_id_ = http_->Start(BuildAihotResetRequest(kAihotResetSources[i], feed.etag));
+        if (aihot_request_id_) {
+            feed.status = AihotFetchStatus::Fetching;
+            host_->OnAihotMonitorChanged(kAihotResetSources[i], feed);
+        } else {
+            FinishAihot(HttpResponse{}, now_mono);
+        }
+        return; // 公开源按顺序取数，最多一个 AIHOT 请求在途
+    }
+}
+
+void Scheduler::FinishAihot(const HttpResponse& response, int64_t now_mono) {
+    aihot_request_id_ = 0;
+    if (host_->IsShuttingDown()) return;
+    auto& feed = aihot_feeds_[aihot_active_feed_];
+    const int64_t delay = UpdateAihotResetFeed(feed, response, NowUnix());
+    feed.next_fetch_mono = now_mono + delay * kMs;
+    if (response.http_status == 566 || response.http_status == 567) {
+        aihot_earliest_fetch_mono_ = feed.next_fetch_mono; // 整个 AIHOT API 的小时限额
+    }
+    Log::WriteF(feed.status == AihotFetchStatus::Ready ? LogLevel::Info : LogLevel::Warn,
+                "aihot", "%s HTTP %d, %zu bytes, next=%llds", kAihotResetSources[aihot_active_feed_].slug,
+                response.http_status, response.body.size(), (long long)delay);
+    host_->OnAihotMonitorChanged(kAihotResetSources[aihot_active_feed_], feed);
 }
 
 void Scheduler::StartFetch(ProviderSched& s, const AccountConfig& acc, int64_t now_mono,
@@ -269,6 +396,11 @@ void ManualKickEchoText(const ManualKickSummary& s, int* kind, std::wstring* tex
 }
 
 void Scheduler::OnResponse(HttpResponse&& r) {
+    if (aihot_request_id_ && r.request_id == aihot_request_id_) {
+        FinishAihot(r, NowMono());
+        RescheduleTimer();
+        return;
+    }
     ProviderSched* sp = FindSched(r.account_id);
     if (!sp) return; // 账户已被删除：丢弃
     sp->in_flight = false;
@@ -298,10 +430,17 @@ void Scheduler::OnResponse(HttpResponse&& r) {
     if (r.network_error) {
         if (r.cancelled && host_->IsShuttingDown()) return;
         s.consecutive_failures = local_hub ? 0 : s.consecutive_failures + 1;
+        // 瞬态网络失败/超时后放开手动重试节流，不让用户被 60s 锁在旧数据上
+        s.last_manual_mono = 0;
         snap->status = FetchStatus::Offline;
         snap->http_status = 0;
-        snap->error_text = r.cancelled ? "请求超时（10s 上限）"
-                              : local_hub ? "本机 hub 无响应" : "网络异常";
+        if (r.cancelled) {
+            char tbuf[48];
+            sprintf_s(tbuf, "请求超时（%us 上限）", (unsigned)(kHttpTotalTimeoutMs / 1000));
+            snap->error_text = tbuf;
+        } else {
+            snap->error_text = local_hub ? "本机 hub 无响应" : "网络异常";
+        }
         snap->next_allowed_mono = 0;
         int64_t delay = BackoffSeconds(s.consecutive_failures);
         delay += JitterSeconds(delay, 10); // 0–10% 正向抖动
@@ -311,25 +450,41 @@ void Scheduler::OnResponse(HttpResponse&& r) {
         char tls[80];
         const char* tls_text = SecureFailureText(r.error_code, tls, sizeof(tls));
         if (tls_text) {
-            Log::WriteF(LogLevel::Warn, "fetch", "%s %s code=%lx 退避=%llds",
+            Log::WriteF(LogLevel::Warn, "fetch", "%s %s code=%lx elapsed=%lldms 退避=%llds",
                         acc->id.c_str(), tls_text, (unsigned long)(r.error_code & 0x7FFFFFFFu),
-                        (long long)delay);
+                        (long long)r.elapsed_ms, (long long)delay);
         } else {
-            Log::WriteF(LogLevel::Warn, "fetch", "%s 网络失败 code=%lu 退避=%llds",
-                        acc->id.c_str(), (unsigned long)r.error_code, (long long)delay);
+            Log::WriteF(LogLevel::Warn, "fetch", "%s 网络失败 code=%lu elapsed=%lldms 退避=%llds",
+                        acc->id.c_str(), (unsigned long)r.error_code, (long long)r.elapsed_ms,
+                        (long long)delay);
         }
         RescheduleTimer();
         return;
     }
 
     snap->http_status = r.http_status;
-    switch (r.http_status) {
+    // 解析器与契约版本查分派表（provider_id 路由）；未知 id → pr 保持默认
+    // （ok=false、无失败性质）走下方 case 200 的 ProtocolError 停机，与旧 if-chain 未命中分支同语义
+    const ProviderOps* ops = ProviderOpsById(r.provider_id);
+    ParseResult pr;
+    if (r.http_status == 200 && ops) pr = ops->parse(r.body, now_utc, now);
+    // 信封业务失败（HTTP 200 + success=false：服务端把错误包在 200 里）按性质折算成等价的
+    // HTTP 状态,复用下方既有的停机/退避分支——鉴权类 ≡ 401（停机,等用户改 Key）,其余
+    // （限流/内部错误等）≡ 5xx（瞬态,退避重试）。2026-12-02 真机事故：GLM 一次 success=false
+    // 落进「结构不兼容 → 停机」,同 Key 复现正常,卡片却停摆 23 小时直到人工刷新。
+    bool envelope = false; // 失败来自 200 信封：文案与日志带服务端给的 code、msg
+    int status = r.http_status;
+    if (status == 200 && !pr.ok && pr.failure != ParseFailure::None) {
+        envelope = true;
+        status = pr.failure == ParseFailure::ServerAuth ? 401 : 503;
+    }
+    const std::string detail =
+        envelope ? EnvelopeFailureDetail(pr, host_->GetKey(*acc)) : std::string();
+    auto with_detail = [&](const char* base) {
+        return detail.empty() ? std::string(base) : std::string(base) + "（" + detail + "）";
+    };
+    switch (status) {
         case 200: {
-            // 解析器与契约版本查分派表（provider_id 路由）；未知 id → pr 保持默认
-            // （ok=false）走下方 ProtocolError 停机，与旧 if-chain 未命中分支同语义
-            const ProviderOps* ops = ProviderOpsById(r.provider_id);
-            ParseResult pr;
-            if (ops) pr = ops->parse(r.body, now_utc, now);
             if (!pr.ok) {
                 s.consecutive_failures = 0;
                 snap->status = FetchStatus::ProtocolError;
@@ -368,7 +523,11 @@ void Scheduler::OnResponse(HttpResponse&& r) {
             s.consecutive_failures = 0;
             s.stopped = false;
             s.rate_limited_until_mono = 0;
-            if (!cfg.query.pause) ScheduleProvider(s, now + EffectiveIntervalSec() * kMs);
+            if (!cfg.query.pause) {
+                const int64_t next_sec =
+                    ComputeNextPollDelaySec(*snap, now_utc, EffectiveIntervalSec(), s.reset_poll);
+                ScheduleProvider(s, now + next_sec * kMs);
+            }
             host_->OnNotifyThreshold(*acc);
             host_->OnSnapshotsChanged(true);
             Log::Write(LogLevel::Info, "fetch", acc->id + " 查询成功");
@@ -380,8 +539,13 @@ void Scheduler::OnResponse(HttpResponse&& r) {
             s.stopped = !local_hub; // 停止该账户自动重试，等待用户修改设置
             s.consecutive_failures = 0;
             snap->status = FetchStatus::AuthError;
+            // 信封里的鉴权失败带上服务端原因（「身份验证失败」/「Token 已过期」等）
             snap->error_text = local_hub ? "连接已失效（Antigravity 刚重启），稍后自动重连"
-                                         : "凭证无效或权限不足";
+                                         : with_detail("凭证无效或权限不足");
+            if (envelope) {
+                Log::WriteF(LogLevel::Warn, "fetch", "%s 服务端拒绝凭证 %s",
+                            acc->id.c_str(), detail.c_str());
+            }
             break;
         case 429: {
             snap->status = FetchStatus::QueryRateLimited;
@@ -419,18 +583,26 @@ void Scheduler::OnResponse(HttpResponse&& r) {
             snap->error_text = "接口不支持或已变化";
             break;
         default:
-            if (r.http_status >= 500) {
+            if (status >= 500) {
                 s.consecutive_failures = local_hub ? 0 : s.consecutive_failures + 1;
-                snap->status = FetchStatus::Offline;
+                // 远端服务端错误单列为 ServerError（状态章「服务端异常」,不说「网络异常」）;
+                // hub 的 5xx 是本机服务未就绪,仍按离线口径,文案另行说明
+                snap->status = local_hub ? FetchStatus::Offline : FetchStatus::ServerError;
                 // hub 冷启动/未登录时也会回 5xx（社区报告,未真机复现）:只描述现象,不断言原因
                 snap->error_text = local_hub ? "Antigravity hub 暂不可用（启动中或未登录）"
-                                             : "服务端错误";
+                                             : with_detail("服务端错误");
                 int64_t delay = BackoffSeconds(s.consecutive_failures);
                 delay += JitterSeconds(delay, 10);
                 if (local_hub) delay = hub_delay();
                 if (!cfg.query.pause) ScheduleProvider(s, now + delay * kMs);
-                Log::WriteF(LogLevel::Warn, "fetch", "%s 5xx=%d 退避=%llds",
-                            acc->id.c_str(), r.http_status, (long long)delay);
+                if (envelope) {
+                    // 2026-12-02 的教训：失败日志只留正文前 8 字节,事后无从判断服务端说了什么
+                    Log::WriteF(LogLevel::Warn, "fetch", "%s 服务端业务失败 %s 退避=%llds",
+                                acc->id.c_str(), detail.c_str(), (long long)delay);
+                } else {
+                    Log::WriteF(LogLevel::Warn, "fetch", "%s 5xx=%d 退避=%llds",
+                                acc->id.c_str(), r.http_status, (long long)delay);
+                }
                 RescheduleTimer();
                 host_->OnSnapshotsChanged(false);
                 return;
@@ -487,6 +659,7 @@ void Scheduler::OnAccountChanged(const std::string& account_id) {
     s->stopped = false;
     s->rate_limited_until_mono = 0;
     s->next_fetch_mono = 0;
+    s->reset_poll = ResetPollState{};
     const AccountConfig* acc = host_->Cfg().FindAccount(account_id);
     ProviderSnapshot* snap = host_->FindSnap(account_id);
     if (!acc || !snap) return;
@@ -508,10 +681,12 @@ void Scheduler::OnAccountChanged(const std::string& account_id) {
 
 void Scheduler::OnSessionLock() {
     locked_or_suspended_ = true;
+    RescheduleTimer();
     Log::Write(LogLevel::Info, "sched", "锁屏：暂停自动查询");
 }
 void Scheduler::OnSuspend() {
     locked_or_suspended_ = true;
+    RescheduleTimer();
 }
 void Scheduler::OnSessionUnlock() {
     locked_or_suspended_ = false;
@@ -525,6 +700,7 @@ void Scheduler::AfterResume() {
     // 数据到期 → 5–15s 随机延迟后各补查一次；合并重复系统事件
     SyncAccounts();
     int64_t now = NowMono();
+    int64_t now_utc = NowUnix();
     int64_t interval = EffectiveIntervalSec();
     for (size_t i = 0; i < host_->AccountCount(); ++i) {
         const AccountConfig& a = host_->AccountAt(i);
@@ -536,7 +712,16 @@ void Scheduler::AfterResume() {
         if (s->stopped || s->in_flight) continue;
         bool expired = snap->last_success_mono == 0 ||
                        (now - snap->last_success_mono) > (int64_t)interval * kMs;
-        if (expired && now >= s->next_fetch_mono) {
+        bool reset_passed = false;
+        for (const auto& w : snap->windows) {
+            if (w.availability == Availability::Known && w.has_reset && w.reset_at_utc > 0 &&
+                w.remaining_percent >= 0 && w.remaining_percent < 100 &&
+                w.reset_at_utc <= now_utc) {
+                reset_passed = true;
+                break;
+            }
+        }
+        if ((expired && now >= s->next_fetch_mono) || reset_passed) {
             ScheduleProvider(*s, now + RandRange(5, 15) * kMs);
         }
     }
@@ -571,11 +756,7 @@ void Scheduler::SetNetworkOnline(bool) {
 
 void Scheduler::RescheduleTimer() {
     int64_t now = NowMono();
-    int64_t best = 0;
-    for (const auto& s : sched_) {
-        int64_t t = s.next_fetch_mono;
-        if (t && (!best || t < best)) best = t;
-    }
+    int64_t best = NextDeadlineMono();
     // 缓存合并落盘时间点（15 分钟）也纳入同一截止时间集合
     int64_t due_ms = best ? (best - now) : 0;
     if (best == 0) {
@@ -586,14 +767,18 @@ void Scheduler::RescheduleTimer() {
     SetTimer(wnd_, 1, delay, nullptr);
 }
 
-int64_t Scheduler::NextDeadlineMs() const {
-    int64_t now = NowMono();
-    int64_t best = 0;
+int64_t Scheduler::NextDeadlineMono() const {
+    int64_t best = AihotDeadline();
     for (const auto& s : sched_) {
         int64_t t = s.next_fetch_mono;
         if (t && (!best || t < best)) best = t;
     }
-    return best ? best - now : -1;
+    return best;
+}
+
+int64_t Scheduler::NextDeadlineMs() const {
+    const int64_t best = NextDeadlineMono();
+    return best ? best - NowMono() : -1;
 }
 
 } // namespace qb

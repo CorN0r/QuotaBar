@@ -12,11 +12,13 @@
 #include "storage.hpp"
 #include "theme.hpp"
 #include "tray_ui.hpp"
+#include "flyout_wnd.hpp"
 #include "tray_ui_internal.hpp" // SyncDraftDisplay（浮条拖放落位后同步页面草稿）
 #include "util.hpp"
 #include <netlistmgr.h>
 #include <wtsapi32.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cwchar>
 #include <fstream>
@@ -280,7 +282,11 @@ bool App::Init(HINSTANCE hinst) {
     ApplySystemTheme_();
     last_text_mode_ = cfg_.display.mode != DisplayMode::TrayOnly
                           ? cfg_.display.mode
-                          : DisplayMode::Free;
+                          : cfg_.display.last_hud_mode;
+    if (last_text_mode_ == DisplayMode::TrayOnly || last_text_mode_ == DisplayMode::Docked)
+        last_text_mode_ = DisplayMode::Embed;
+    if (cfg_.display.mode != DisplayMode::TrayOnly)
+        cfg_.display.last_hud_mode = cfg_.display.mode;
     {
         // secrets 迁移/对齐到账户列表（v1 三段自动映射到同类型账户）
         std::vector<std::string> keys;
@@ -308,7 +314,13 @@ bool App::Init(HINSTANCE hinst) {
     LoadStartupState();
 
     http_ = std::make_unique<HttpClient>();
-    if (!http_->Init(hwnd_, kMsgHttpDone, [this](HttpResponse&& r) { sched_->OnResponse(std::move(r)); })) {
+    if (!http_->Init(hwnd_, kMsgHttpDone, [this](HttpResponse&& r) {
+            if (r.account_id == "__probe__") {
+                OnProbeResponse_(std::move(r));
+                return;
+            }
+            sched_->OnResponse(std::move(r));
+        })) {
         Log::Write(LogLevel::Error, "app", "HTTP 初始化失败");
     }
     sched_ = std::make_unique<Scheduler>();
@@ -328,6 +340,7 @@ bool App::Init(HINSTANCE hinst) {
         }
         tray_->RefreshMenuState();
     });
+    overlay_->SetArrangeExitCallback([this]() { SetArrangeMode(false); });
 
     // 任务栏内嵌槽(display.mode=Embed 时启用;窗口/设备懒建,失败不阻塞其他模式)
     slot_ = std::make_unique<TaskbarSlot>();
@@ -342,10 +355,42 @@ bool App::Init(HINSTANCE hinst) {
         }
         tray_->RefreshMenuState();
     });
+    slot_->SetClickCallback([this](bool right_click, const RECT& rc) {
+        if (right_click) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            CmdShowContextMenu(pt);
+        } else {
+            CmdToggleFlyout(rc);
+        }
+    });
+    slot_->SetArrangeCallbacks(
+        [this](int dip) {
+            cfg_.display.slot_offset_x_dip = std::min(std::max(dip, -200), 200);
+            SyncDraftDisplay(cfg_.display);
+            if (tray_) tray_->UpdateDetailText();
+        },
+        [this](int dip) {
+            CommitSlotOffsetDip(dip);
+            SyncDraftDisplay(cfg_.display);
+            if (tray_) tray_->UpdateDetailText();
+        },
+        [this]() { SetArrangeMode(false); });
 
     tray_ = std::make_unique<TrayUi>();
     tray_->Init(hinst, hwnd_, this);
     tray_->UpdateTip(TipText_());
+
+    flyout_ = std::make_unique<FlyoutWnd>();
+    flyout_->Init(hinst, hwnd_, this);
+    reset_popup_ = std::make_unique<notify::ResetPopupWnd>();
+    reset_popup_->Init(hinst, [this]() { CmdOpenQuota(); });
+    aihot_popup_ = std::make_unique<notify::ResetPopupWnd>();
+    aihot_popup_->Init(hinst, [this]() {
+        if (flyout_) flyout_->Hide();
+        if (tray_) tray_->ShowMainAt(kPageResetMonitor);
+    }, [this]() { ConfirmAihotNotice(); });
+    SyncGlobalHotkey();
 
     // 网络监视失败静默降级：退避机制兜底（§9.1"没有通知时按退避调度"）
     net_ = std::make_unique<NetWatch>();
@@ -360,13 +405,14 @@ bool App::Init(HINSTANCE hinst) {
 
     RefreshDisplay();
     sched_->Start();
+    UpdateAihotPopup();
 
-    // 首次运行：自动打开主窗口额度页并展开「添加卡片」（账户设置并入卡片）
+    // 首次运行：打开主窗口额度页（零账户时自动呈现「环境雷达」零配置引导视图）
     if (!cfg_.first_run_done) {
         cfg_.first_run_done = true;
         config_dirty_ = true;
         SaveConfigIfDirty_();
-        tray_->ShowQuotaAddPanel();
+        tray_->ShowMainAt(kPageQuota);
     } else {
         SaveConfigIfDirty_(); // autostart 漂移等任何未落盘变更
     }
@@ -377,7 +423,8 @@ bool App::Init(HINSTANCE hinst) {
 int App::Run() {
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { // -1=错误：读未初始化 wParam 无意义，直接退出
-        // 主窗口打开时优先走其对话框导航（Tab/Esc/方向键）
+        // 浮层或主窗口打开时优先走其按键预翻译（Esc/Enter/Tab/方向键）
+        if (flyout_ && flyout_->PreTranslateMessage(&msg)) continue;
         if (tray_ && tray_->PreTranslateMessage(&msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
@@ -464,6 +511,15 @@ LRESULT App::HandleMessage(UINT m, WPARAM w, LPARAM l) {
                 }
             }
             return 0;
+        case kMsgToggleFlyout:
+            CmdToggleFlyoutAuto();
+            return 0;
+        case WM_HOTKEY:
+            if (w == kHotkeyPeek) {
+                CmdToggleFlyoutAuto();
+                return 0;
+            }
+            return DefWindowProcW(hwnd_, m, w, l);
 
         case WM_WTSSESSION_CHANGE:
             if (w == WTS_SESSION_LOCK) {
@@ -523,8 +579,15 @@ void App::BeginShutdown() {
     KillTimer(hwnd_, kTimerFsCheck);
     KillTimer(hwnd_, kTimerSlotPoll);
     if (fs_hook_) { UnhookWinEvent(fs_hook_); fs_hook_ = nullptr; }
+    if (hotkey_registered_) {
+        UnregisterHotKey(hwnd_, kHotkeyPeek);
+        hotkey_registered_ = false;
+    }
     WTSUnRegisterSessionNotification(hwnd_);
     if (net_) { net_.reset(); }
+    if (reset_popup_) { reset_popup_->Shutdown(); reset_popup_.reset(); }
+    if (aihot_popup_) { aihot_popup_->Shutdown(); aihot_popup_.reset(); }
+    if (flyout_) { flyout_->Shutdown(); flyout_.reset(); }
     if (slot_) { slot_->Destroy(); slot_.reset(); }
     if (tray_) tray_->Shutdown();
     if (overlay_) overlay_->Destroy();
@@ -631,6 +694,8 @@ void App::LoadStartupState() {
 
     CacheData cache;
     if (!LoadCache(cache)) return;
+    aihot_notified_ = std::move(cache.aihot_notified);
+    aihot_pending_ = std::move(cache.aihot_pending);
     // 凭证版本匹配才采用缓存（跨账户隔离：换 Key 后旧数据不得出现）
     for (auto& cs : cache.items) {
         if (cs.account_id.empty()) continue;
@@ -665,6 +730,7 @@ bool App::AddAccount(AccountType type, const std::wstring& alias_w, const std::s
     if (st.cfg.alias.empty()) st.cfg.alias = ProviderDefaultAlias(type);
     st.cfg.enabled = true;
     st.cfg.card_visible = true;
+    st.cfg.hud_pinned = true;
     st.cfg.cred_rev = 1; // 新建账户 = v1 凭证
     if (ProviderUsesApiKey(type)) st.key = Trim(key);
     st.snap.provider_id = ProviderIdOf(type);
@@ -687,7 +753,7 @@ bool App::RemoveAccount(const std::string& id) {
     accounts_.erase(it);
     // 通知跟踪与历史一并丢弃（id 永不复用，历史无回归价值）
     notify_.erase(std::remove_if(notify_.begin(), notify_.end(),
-                                 [&](const NotifyTrack& t) { return t.id == id; }),
+                                 [&](const notify::AccountNotifyTrack& t) { return t.id == id; }),
                   notify_.end());
     history_.accounts.erase(std::remove_if(history_.accounts.begin(),
                                            history_.accounts.end(),
@@ -728,7 +794,12 @@ App::AccountCommit App::UpdateAccount(const std::string& id, const std::wstring&
     if (!alias.empty()) st->cfg.alias = alias;
     if (key_changed) {
         st->key = Trim(key);
-        // 凭证版本隔离：旧 Key 期的历史序列切段（跨账户混算会污染速率/今日消耗）
+        // 凭证版本隔离：换 Key 后清空旧账户历史与重置跟踪，防止新 Key 首次查询误报「额度已恢复」
+        notify_.erase(std::remove_if(notify_.begin(), notify_.end(),
+                                     [&](const notify::AccountNotifyTrack& t) {
+                                         return t.id == id;
+                                     }),
+                      notify_.end());
         history_.accounts.erase(std::remove_if(history_.accounts.begin(),
                                                history_.accounts.end(),
                                                [&](const AccountHistory& h) {
@@ -767,6 +838,18 @@ bool App::SetAccountVisible(const std::string& id, bool on) {
     RefreshDisplay();
     return ok;
 }
+bool App::SetAccountScope(const std::string& id, AccountScope scope) {
+    AccountState* st = FindAccount(id);
+    if (!st || st->cfg.Scope() == scope) return true;
+    const bool was_enabled = st->cfg.enabled;
+    st->cfg.SetScope(scope);
+    SyncCfgAccounts_();
+    config_dirty_ = true;
+    bool ok = SaveConfigIfDirty_();
+    if (was_enabled != st->cfg.enabled) sched_->OnSettingsChanged();
+    RefreshDisplay();
+    return ok;
+}
 bool App::SetAccountAlertPct(const std::string& id, int pct) {
     AccountState* st = FindAccount(id);
     if (!st) return true;
@@ -774,20 +857,37 @@ bool App::SetAccountAlertPct(const std::string& id, int pct) {
     if (st->cfg.alert_pct == pct) return true;
     st->cfg.alert_pct = pct;
     // 换阈值即重置滞回：新阈值下允许立刻按新口径判断
-    NotifyTrack* tr = FindTrack_(id);
+    notify::AccountNotifyTrack* tr = FindTrack_(id);
     if (tr) tr->below_fired = false;
     SyncCfgAccounts_();
     config_dirty_ = true;
     bool ok = SaveConfigIfDirty_();
+    RefreshDisplay();
     Log::WriteF(LogLevel::Info, "notify", "%s 阈值改为 %d", id.c_str(), pct);
     return ok;
 }
+bool App::SetAccountAlertCny(const std::string& id, double cny) {
+    AccountState* st = FindAccount(id);
+    if (!st) return true;
+    double norm = cny < 0.0 ? -1.0 : (cny == 0.0 ? 0.0 : std::min(std::max(cny, 0.5), 99999.0));
+    if (std::fabs(st->cfg.alert_cny - norm) < 0.005) return true;
+    st->cfg.alert_cny = norm;
+    if (norm >= 0.0 && st->cfg.alert_pct == 1) st->cfg.alert_pct = 0; // 清理旧关闭位
+    notify::AccountNotifyTrack* tr = FindTrack_(id);
+    if (tr) tr->below_fired = false;
+    SyncCfgAccounts_();
+    config_dirty_ = true;
+    bool ok = SaveConfigIfDirty_();
+    RefreshDisplay();
+    Log::WriteF(LogLevel::Info, "notify", "%s 金额阈值改为 %.2f", id.c_str(), norm);
+    return ok;
+}
 bool App::MoveAccountOrder(const std::string& id, int vis_to) {
-    // 找到该账户在"可见序列"中的当前位置，再按目标位整体重排（隐藏卡原位保留）
+    // 找到该账户在活动序列（enabled）中的当前位置，再按目标位整体重排（暂停卡原位保留）
     std::vector<size_t> vis;
     size_t from_pos = SIZE_MAX;
     for (size_t i = 0; i < accounts_.size(); ++i) {
-        if (!accounts_[i].cfg.card_visible) continue;
+        if (!accounts_[i].cfg.enabled) continue;
         if (accounts_[i].cfg.id == id) from_pos = vis.size();
         vis.push_back(i);
     }
@@ -797,7 +897,7 @@ bool App::MoveAccountOrder(const std::string& id, int vis_to) {
     std::vector<std::pair<std::string, std::string>> key_by_id;
     for (const auto& a : accounts_) key_by_id.push_back({a.cfg.id, a.key});
     MoveVisibleInVector(accounts_, from_pos, vis_to,
-                        [](const AccountState& a) { return a.cfg.card_visible; });
+                        [](const AccountState& a) { return a.cfg.enabled; });
     for (auto& a : accounts_)
         for (const auto& kv : key_by_id)
             if (kv.first == a.cfg.id) a.key = kv.second;
@@ -888,6 +988,9 @@ void App::ApplySystemTheme_() {
             return TRUE;
         }, 0);
     }
+    if (flyout_) flyout_->ApplyTheme();
+    if (reset_popup_) reset_popup_->ApplyTheme();
+    if (aihot_popup_) aihot_popup_->ApplyTheme();
 }
 bool App::SetUiThemeMode(int mode) {
     if (mode < 0 || mode > 2) return true;
@@ -899,17 +1002,20 @@ bool App::SetUiThemeMode(int mode) {
     Log::WriteF(LogLevel::Info, "app", "ui theme mode -> %d", mode);
     return ok;
 }
-void App::Notify_(const wchar_t* title, const std::wstring& body) {
+bool App::Notify_(const wchar_t* title, const std::wstring& body, notify::ToastStyle style) {
     // Toast 优先（Win11 原生通知中心）；AUMID 捷径缺失/系统关闭通知 → 托盘气球兜底
-    if (notify::EnsureToastShortcut() && notify::ShowToast(notify::kAumid, title, body)) {
-        return;
+    if (notify::EnsureToastShortcut() &&
+        notify::ShowToast(notify::kAumid, title, body, style)) {
+        return true;
     }
-    if (tray_) tray_->ShowBubble(title, body);
+    const bool audible = style != notify::ToastStyle::Silent;
+    if (tray_) tray_->ShowBubble(title, body, audible);
+    return false;
 }
-NotifyTrack* App::FindTrack_(const std::string& id) {
+notify::AccountNotifyTrack* App::FindTrack_(const std::string& id) {
     for (auto& t : notify_)
         if (t.id == id) return &t;
-    NotifyTrack t;
+    notify::AccountNotifyTrack t;
     t.id = id;
     notify_.push_back(std::move(t));
     return &notify_.back();
@@ -921,13 +1027,16 @@ void App::SaveCacheNow(bool force) {
     if (!force && now - last_cache_save_mono_ < 15 * 60 * 1000) return; // 合并 ≥15 分钟
     CacheData c;
     c.saved_at_utc = NowUnix();
+    std::erase_if(aihot_notified_, [&](const auto& entry) { return entry.second <= c.saved_at_utc; });
+    c.aihot_notified = aihot_notified_;
+    c.aihot_pending = aihot_pending_;
     // 未配置/无成功数据的快照不落盘（避免把"待配置"当缓存）；无 Key 类不入盘——本机
     // 凭证源可能已换账户（codex 换 ChatGPT 账户、antigravity 换 Google 账户）,旧快照不得冒充
     for (const auto& a : accounts_) {
         if (!ProviderUsesApiKey(a.cfg.type)) continue;
         if (a.snap.last_success_at_utc > 0) c.items.push_back(a.snap);
     }
-    if (!c.items.empty()) {
+    if (!c.items.empty() || !c.aihot_notified.empty() || !c.aihot_pending.empty() || cache_dirty_) {
         if (SaveCache(c)) {
             cache_dirty_ = false;
             last_cache_save_mono_ = now;
@@ -949,8 +1058,8 @@ bool App::SaveSecretsNow() {
     return true;
 }
 
-std::vector<DetailCard> App::DetailCards(bool visible_only) const {
-    return BuildDetailCards(AccountViews(false, visible_only), NowUnix(),
+std::vector<DetailCard> App::DetailCards(bool active_only) const {
+    return BuildDetailCards(AccountViews(active_only, false), NowUnix(),
                             cfg_.EffectiveIntervalSec(), &history_);
 }
 
@@ -960,6 +1069,14 @@ std::vector<AccountView> App::AccountViews(bool enabled_only, bool visible_only)
         if (enabled_only && !a.cfg.enabled) continue;
         if (visible_only && !a.cfg.card_visible) continue;
         out.push_back({&a.cfg, &a.snap});
+    }
+    return out;
+}
+
+std::vector<AccountView> App::HudAccountViews() const {
+    std::vector<AccountView> out;
+    for (const auto& a : accounts_) {
+        if (a.cfg.enabled && a.cfg.hud_pinned) out.push_back({&a.cfg, &a.snap});
     }
     return out;
 }
@@ -988,8 +1105,8 @@ void App::RefreshDisplay() {
     opt.low_quota_color = cfg_.display.low_quota_color;
     opt.brand_color_names = cfg_.display.brand_color_names;
     opt.embed_show_windows = cfg_.display.embed_show_windows;
-    // 常驻条/圆环成员 = 启用的账户（停用即隐藏；卡片显隐只影响详情页）
-    std::vector<AccountView> live = AccountViews(true, false);
+    // 常驻条/圆环成员 = 钉在任务栏的活动账户（仅面板/暂停不占常驻条）
+    std::vector<AccountView> live = HudAccountViews();
     DisplayModel model = BuildDisplayModel(live, opt, NowUnix(), NowMono(),
                                            cfg_.EffectiveIntervalSec());
     if (embed) {
@@ -1024,6 +1141,7 @@ void App::RefreshDisplay() {
         tray_->UpdateTip(TipText_());
         tray_->UpdateDetailText();
     }
+    if (flyout_) flyout_->Refresh();
 }
 
 // ---------- 托盘提示（单行摘要） ----------
@@ -1032,7 +1150,7 @@ std::wstring App::TipText_() const {
     DisplayOptions opt;
     opt.two_lines = false;
     opt.dark_text = false;
-    DisplayModel m = BuildDisplayModel(AccountViews(true, false), opt, NowUnix(), NowMono(),
+    DisplayModel m = BuildDisplayModel(HudAccountViews(), opt, NowUnix(), NowMono(),
                                        cfg_.EffectiveIntervalSec());
     std::wstring tip;
     for (const auto& line : m.lines) {
@@ -1068,22 +1186,220 @@ void App::CmdRefreshAll() {
     std::wstring text;
     ManualKickEchoText(sum, &kind, &text);
     if (tray_) tray_->ShowEcho(kind, text);
+    if (flyout_) flyout_->ShowEcho(kind ? kEchoOk : kEchoInfo, text);
     if (tray_) tray_->RefreshMenuState();
 }
-void App::CmdToggleDetail() { if (tray_) tray_->ToggleDetail(); }
-void App::CmdOpenQuota() { if (tray_) tray_->ShowMainAt(kPageQuota); }
-void App::CmdOpenDisplay() { if (tray_) tray_->ShowMainAt(kPageDisplay); }
+void App::CmdToggleFlyout(const RECT& anchor_rc) {
+    if (flyout_) flyout_->Toggle(anchor_rc);
+}
+void App::CmdToggleFlyoutAuto() {
+    RECT anchor{};
+    if (slot_ && slot_->ScreenRect(anchor)) {
+        CmdToggleFlyout(anchor);
+        return;
+    }
+    CmdToggleFlyout(RECT{});
+}
+void App::CmdShowContextMenu(POINT screen_pt) {
+    if (flyout_) flyout_->Hide();
+    if (tray_) tray_->ShowContextMenu(screen_pt);
+}
+void App::SyncGlobalHotkey() {
+    if (!hwnd_) return;
+    if (hotkey_registered_) {
+        UnregisterHotKey(hwnd_, kHotkeyPeek);
+        hotkey_registered_ = false;
+    }
+    if (!cfg_.query.hotkey_enabled) return;
+    hotkey_registered_ = RegisterHotKey(hwnd_, kHotkeyPeek, MOD_ALT | MOD_NOREPEAT, 'Q') != FALSE;
+    if (!hotkey_registered_) {
+        Log::Write(LogLevel::Warn, "app", "全局热键 Alt+Q 注册失败（可能已被其他程序占用）");
+    }
+}
+void App::CmdToggleDetail() {
+    if (flyout_) flyout_->Hide();
+    if (tray_) tray_->ToggleDetail();
+}
+void App::OnAihotMonitorChanged(const AihotResetSource& source, const AihotResetFeed& feed) {
+    if (tray_ && tray_->page() == kPageResetMonitor) tray_->UpdateDetailText();
+    if (!cfg_.notify.aihot_reset_reminder || cfg_.query.pause ||
+        feed.status != AihotFetchStatus::Ready || !feed.snapshot) return;
+
+    const auto announcements = TakeNewAihotAnnouncements(source, *feed.snapshot, aihot_notified_,
+                                                         NowUnix());
+    if (announcements.empty()) return;
+    for (const auto& event : announcements) {
+        auto notice = MakeAihotPendingNotice(source, event);
+        if (std::any_of(aihot_pending_.begin(), aihot_pending_.end(),
+                        [&](const AihotPendingNotice& old) { return old.key == notice.key; })) continue;
+        aihot_pending_.push_back(std::move(notice));
+    }
+    cache_dirty_ = true;
+    SaveCacheNow(true);
+    UpdateAihotPopup();
+}
+
+void App::UpdateAihotPopup() {
+    if (!aihot_popup_) return;
+    if (!cfg_.notify.aihot_reset_reminder || aihot_pending_.empty()) {
+        aihot_popup_->Hide();
+    } else {
+        aihot_popup_->SetPendingCount(aihot_pending_.size());
+        if (!aihot_popup_->IsVisible()) {
+            const auto& next = aihot_pending_.front();
+            aihot_popup_->Show(Utf8ToWide(next.title), Utf8ToWide(next.body), false, true);
+        }
+    }
+    if (reset_popup_) {
+        const int inset = aihot_popup_->IsVisible() ? aihot_popup_->HeightDip() + 8 : 0;
+        reset_popup_->SetBottomInsetDip(inset);
+    }
+}
+
+void App::ConfirmAihotNotice() {
+    if (aihot_pending_.empty()) return;
+    aihot_pending_.pop_front();
+    cache_dirty_ = true;
+    SaveCacheNow(true);
+    UpdateAihotPopup();
+}
+
+void App::CmdOpenQuota() {
+    if (flyout_) flyout_->Hide();
+    if (tray_) tray_->ShowMainAt(kPageQuota);
+}
+void App::CmdOpenQuotaAdd() {
+    if (flyout_) flyout_->Hide();
+    if (!tray_) return;
+    if (accounts_.empty()) tray_->ShowMainAt(kPageQuota);
+    else tray_->ShowQuotaAddPanel();
+}
+void App::CmdInspectAccount(const std::string& account_id) {
+    if (flyout_) flyout_->Hide();
+    if (tray_) tray_->ShowAccountInspector(account_id);
+}
+void App::CmdOpenDisplay() {
+    if (flyout_) flyout_->Hide();
+    if (tray_) tray_->ShowMainAt(kPageDisplay);
+}
+
+bool App::TestAccountKey(AccountType type, const std::string& key, ProbeFn cb) {
+    if (!http_ || !cb) return false;
+    std::string k = Trim(key);
+    if (ProviderUsesApiKey(type) && k.empty()) {
+        cb(false, L"请先输入 API Key");
+        return false;
+    }
+    if (probe_req_id_ > 0) {
+        http_->Cancel(probe_req_id_);
+        probe_req_id_ = 0;
+    }
+    const ProviderOps& ops = ProviderOpsOf(type);
+    ProviderRequest req;
+    req.spec = ops.build_request({});
+    req.provider_id = ops.id;
+    req.account_id = "__probe__";
+    req.auth_header = req.spec.auth_bearer ? ("Bearer " + k) : k;
+    probe_type_ = type;
+    probe_cb_ = std::move(cb);
+    probe_req_id_ = http_->Start(std::move(req));
+    if (probe_req_id_ <= 0) {
+        auto fn = std::move(probe_cb_);
+        probe_cb_ = nullptr;
+        if (fn) fn(false, L"探活请求启动失败");
+        return false;
+    }
+    return true;
+}
+
+void App::OnProbeResponse_(HttpResponse&& r) {
+    if (r.cancelled || (probe_req_id_ > 0 && r.request_id != probe_req_id_)) return;
+    probe_req_id_ = 0;
+    auto cb = std::move(probe_cb_);
+    probe_cb_ = nullptr;
+    if (!cb) return;
+    if (r.network_error) {
+        cb(false, L"网络连接失败或超时");
+        return;
+    }
+    if (r.http_status == 401 || r.http_status == 403) {
+        cb(false, L"HTTP 401/403：密钥无效或权限不足");
+        return;
+    }
+    if (r.http_status == 429) {
+        cb(false, L"HTTP 429：平台限频，请稍后再试");
+        return;
+    }
+    if (r.http_status != 200) {
+        wchar_t b[64];
+        swprintf_s(b, L"HTTP %d：服务端返回错误", r.http_status);
+        cb(false, b);
+        return;
+    }
+    const ProviderOps& ops = ProviderOpsOf(probe_type_);
+    ParseResult pr = ops.parse(r.body, NowUnix(), NowMono());
+    if (!pr.ok) {
+        cb(false, pr.error.empty() ? L"响应结构无法识别" : Utf8ToWide(pr.error));
+        return;
+    }
+    std::wstring summary = L"连接正常";
+    if (!pr.balances.empty()) {
+        if (const MoneyBalance* mb = PrimaryBalance(pr.balances))
+            summary += L" · 余额 " + Utf8ToWide(mb->currency == "CNY" ? ("¥" + mb->total_raw)
+                                                                     : (mb->currency + " " + mb->total_raw));
+    } else if (!pr.windows.empty()) {
+        for (const auto& w : pr.windows) {
+            if (w.remaining_percent >= 0) {
+                summary += L" · " + Utf8ToWide(w.label) + L" " +
+                           std::to_wstring(w.remaining_percent) + L"%";
+                break;
+            }
+        }
+    }
+    cb(true, summary);
+}
+
+void App::SetArrangeMode(bool on) {
+    if (cfg_.display.mode == DisplayMode::TrayOnly) on = false;
+    if (arrange_mode_ == on) return;
+    arrange_mode_ = on;
+    if (slot_) slot_->SetArrangeMode(on && cfg_.display.mode == DisplayMode::Embed);
+    if (overlay_)
+        overlay_->SetArrangeMode(on && (cfg_.display.mode == DisplayMode::Free ||
+                                        cfg_.display.mode == DisplayMode::Rings));
+    if (tray_) tray_->UpdateDetailText();
+}
+
+bool App::ResetDisplayPosition() {
+    if (cfg_.display.mode == DisplayMode::Embed) {
+        return CommitSlotOffsetDip(0);
+    }
+    cfg_.display.bar_snap = true;
+    cfg_.display.bar_snap_x_dip = -40;
+    cfg_.display.bar_snap_y_dip = 0;
+    cfg_.display.free_pos_x_dip = 120;
+    cfg_.display.free_pos_y_dip = 40;
+    SyncDraftDisplay(cfg_.display);
+    config_dirty_ = true;
+    bool ok = SaveConfigIfDirty_();
+    RefreshDisplay();
+    return ok;
+}
 
 void App::CmdTogglePause() {
     cfg_.query.pause = !cfg_.query.pause;
     CommitConfig(cfg_);
 }
 void App::CmdToggleTrayOnly() {
-    // 「仅托盘」往返记忆:回到上次非托盘文字模式(浮条/内嵌/圆环均可)
+    // 「仅托盘 / 关闭常驻显示」往返记忆：回到上次非托盘形态（内嵌/浮条/圆环）
     if (cfg_.display.mode == DisplayMode::TrayOnly) {
-        cfg_.display.mode = last_text_mode_;
+        DisplayMode back = cfg_.display.last_hud_mode;
+        if (back == DisplayMode::TrayOnly || back == DisplayMode::Docked) back = last_text_mode_;
+        if (back == DisplayMode::TrayOnly || back == DisplayMode::Docked) back = DisplayMode::Embed;
+        cfg_.display.mode = back;
     } else {
         last_text_mode_ = cfg_.display.mode;
+        cfg_.display.last_hud_mode = cfg_.display.mode;
         cfg_.display.mode = DisplayMode::TrayOnly;
     }
     config_dirty_ = true;
@@ -1093,31 +1409,62 @@ void App::CmdToggleTrayOnly() {
 }
 void App::CmdExit() { RequestExit(); }
 
+std::wstring App::CmdTestResetNotify() {
+    notify::ResetNotifyEvent sample;
+    sample.triggered = true;
+    sample.from_exhausted = true;
+    sample.still_blocked = false;
+    sample.style = notify::ToastStyle::Reminder;
+    sample.title = L"QuotaBar · 额度已恢复，可以继续工作了";
+    sample.body = L"测试提醒：示例账户（5h）已从耗尽恢复至 100%，现在可以继续使用了";
+    if (notify::ShouldUseFloatingPopup(cfg_.notify.reset_popup_mode, sample) && reset_popup_) {
+        reset_popup_->Show(sample.title, sample.body, true, true);
+        return L"已弹出独立恢复提醒窗（右下角，点「继续工作」关闭）";
+    }
+    const bool toast_ok = Notify_(sample.title.c_str(), sample.body, sample.style);
+    return toast_ok ? L"已发送 Windows 系统提醒通知（若未弹出请检查勿扰模式，或切换独立弹窗）"
+                    : L"系统通知未启用，已回落托盘气泡（可切换「独立弹窗」绕过系统勿扰）";
+}
+
 void App::CmdClearLocalData() {
-    // 调用方已确认；清空数据并复位内存态（§11）
+    // 调用方已确认；清空数据并回到零配置「环境雷达」空态（不再强塞 4 张未配置默认卡）
     WipeLocalData();
     cfg_ = AppConfig{};
-    cfg_.accounts = AppConfig::Defaults();
+    cfg_.first_run_done = true;
+    cfg_.accounts.clear();
     accounts_.clear();
-    for (const auto& a : cfg_.accounts) {
-        AccountState st;
-        st.cfg = a;
-        accounts_.push_back(std::move(st));
-    }
     cache_dirty_ = false;
-    config_dirty_ = false;
+    config_dirty_ = true;
+    SaveConfigIfDirty_();
     history_ = UsageHistory{}; // 历史随本地数据一并清除
     history_dirty_ = false;
     notify_.clear();           // 通知滞回/重置跟踪复位
+    aihot_notified_.clear();
+    aihot_pending_.clear();
+    UpdateAihotPopup();
+    if (sched_) sched_->OnSettingsChanged();
     if (tray_) tray_->RefreshMenuState();
     RefreshDisplay();
     Log::Write(LogLevel::Info, "app", "本地数据已清除");
 }
 
 // 显示设置即调即存：只替换 display 分组并立即刷新常驻条/圆环/嵌入槽。
-// 账户、刷新间隔等仍走完整 CommitConfig（草稿+保存键语义）。返回落盘结果。
 bool App::ApplyDisplayLive(const DisplayConfig& disp) {
     cfg_.display = disp;
+    if (cfg_.display.mode != DisplayMode::TrayOnly) {
+        cfg_.display.last_hud_mode = cfg_.display.mode;
+        last_text_mode_ = cfg_.display.mode;
+    }
+    if (arrange_mode_) {
+        if (cfg_.display.mode == DisplayMode::TrayOnly) {
+            SetArrangeMode(false);
+        } else {
+            if (slot_) slot_->SetArrangeMode(cfg_.display.mode == DisplayMode::Embed);
+            if (overlay_)
+                overlay_->SetArrangeMode(cfg_.display.mode == DisplayMode::Free ||
+                                         cfg_.display.mode == DisplayMode::Rings);
+        }
+    }
     config_dirty_ = true;
     bool ok = SaveConfigIfDirty_();
     RefreshDisplay();
@@ -1156,6 +1503,7 @@ bool App::CommitSnap(bool snap, int snap_x_dip) {
 
 bool App::CommitConfig(const AppConfig& next) {
     bool autostart_changed = next.query.autostart != cfg_.query.autostart;
+    bool hotkey_changed = next.query.hotkey_enabled != cfg_.query.hotkey_enabled;
     bool pause_changed = next.query.pause != cfg_.query.pause;
     // account_seq/first_run_done 单调字段以运行值为准：next 常来自 RebuildPage 的
     // 草稿快照，若其间发生过 AddAccount，草稿里的旧 seq 会回退——下一次新增账户
@@ -1175,47 +1523,54 @@ bool App::CommitConfig(const AppConfig& next) {
             cfg_.query.autostart = !cfg_.query.autostart;
         }
     }
+    if (hotkey_changed) SyncGlobalHotkey();
     config_dirty_ = true;
     bool ok = SaveConfigIfDirty_();
     if (sched_) sched_->OnSettingsChanged(); // 暂停/间隔/账户变化后重算
+    UpdateAihotPopup();
     RefreshDisplay();
     if (tray_) tray_->RefreshMenuState();
     (void)pause_changed;
     return ok;
 }
 
-// ---------- 阈值通知与重置提醒（B 迭代 2026-09-15 重构） ----------
-// 跟踪恒续（无论通知开关），保证关闭再开启后不误报陈旧状态；提醒按开关发出。
-// 百分比账户：每账户阈值（alert_pct：0=继承全局 1=关闭 5..95=自定义）+ 滞回（回升 +5% 重臂）。
-// 金额账户：全局 ¥ 阈值（显示设置配置）+ ¥2 滞回。codex 不参与阈值提醒，仅重置检测。
+// ---------- 阈值通知与逐窗口重置/耗尽恢复提醒 ----------
+// 跟踪恒续（无论提醒开关），保证关闭再开启后不误报陈旧状态；提醒按各自开关发出：
+//  - 重置/耗尽恢复提醒由 cfg_.notify.reset_reminder 独立控制（触发范围 reset_trigger，
+//    弹窗方式 reset_popup_mode：系统 Toast / 独立置顶轻弹窗 / 耗尽独立弹窗）；
+//  - 低额阈值预警由 cfg_.notify.enabled 控制：百分比账户按逐账户 alert_pct + 5% 滞回，
+//    金额账户按 EffectiveLowCny + ¥2 滞回。codex 不参与低额预警，但完整参与重置检测。
 void App::OnNotifyThreshold(const AccountConfig& acc) {
     const ProviderSnapshot* snap = FindSnap(acc.id);
     if (!snap) return;
-    NotifyTrack* tr = FindTrack_(acc.id);
+    notify::AccountNotifyTrack* tr = FindTrack_(acc.id);
     std::wstring name = Utf8ToWide(acc.alias.empty() ? ProviderDefaultAlias(acc.type)
                                                      : acc.alias);
 
-    // ---- 已知窗口的最小剩余% 与主窗口重置时刻（重置检测跨类型通用） ----
+    // ---- 1) 逐窗口重置 / 耗尽恢复检测（不依赖低额预警开关） ----
+    const notify::ResetNotifyEvent rev =
+        notify::EvaluateQuotaReset(*tr, acc, *snap, cfg_.notify);
+    if (rev.triggered && cfg_.notify.reset_reminder) {
+        Log::WriteF(LogLevel::Info, "notify",
+                    "%s 触发重置提醒 exhausted=%d blocked=%d popup_mode=%d",
+                    acc.id.c_str(), rev.from_exhausted ? 1 : 0, rev.still_blocked ? 1 : 0,
+                    cfg_.notify.reset_popup_mode);
+        if (notify::ShouldUseFloatingPopup(cfg_.notify.reset_popup_mode, rev) && reset_popup_) {
+            const bool urgent = rev.from_exhausted && !rev.still_blocked;
+            reset_popup_->Show(rev.title, rev.body, urgent, urgent);
+        } else {
+            Notify_(rev.title.c_str(), rev.body, rev.style);
+        }
+    }
+
+    // ---- 2) 低额阈值预警（由 cfg_.notify.enabled 独立控制） ----
+    if (!cfg_.notify.enabled) return;
+
     int best = 101;
-    int64_t primary_reset = 0;
     for (const auto& w : snap->windows) {
         if (w.availability != Availability::Known || w.remaining_percent < 0) continue;
         best = std::min(best, (int)w.remaining_percent);
-        if (w.has_reset && w.reset_at_utc > primary_reset) primary_reset = w.reset_at_utc;
     }
-
-    // ---- 重置恢复提醒：上一周期临近耗尽（≤25%）且重置时刻推进 → 新周期已恢复 ----
-    if (tr->last_reset > 0 && primary_reset > tr->last_reset && tr->last_pct >= 0 &&
-        tr->last_pct <= 25 && best > tr->last_pct && best <= 100 &&
-        cfg_.notify.enabled && cfg_.notify.reset_reminder) {
-        wchar_t buf[96];
-        swprintf_s(buf, L"%s 额度已重置，当前剩余 %d%%", name.c_str(), best);
-        Notify_(L"QuotaBar 额度已恢复", buf);
-    }
-    if (primary_reset > 0) tr->last_reset = primary_reset;
-    if (best != 101) tr->last_pct = best;
-
-    if (!cfg_.notify.enabled) return;
 
     if (ProviderAlertCapable(acc.type)) {
         if (best == 101) return; // 暂无已知窗口
@@ -1234,18 +1589,20 @@ void App::OnNotifyThreshold(const AccountConfig& acc) {
         tr->below_fired = true;
         wchar_t buf[96];
         swprintf_s(buf, L"%s 剩余额度 %d%%（低于 %d%%）", name.c_str(), best, thr);
-        Notify_(L"QuotaBar 额度提醒", buf);
+        Notify_(L"QuotaBar 额度提醒", buf, notify::ToastStyle::Silent);
     } else if (acc.type == AccountType::Deepseek) {
+        const double eff_cny = EffectiveLowCny(acc, cfg_.notify.deepseek_threshold_cny);
+        if (eff_cny <= 0.0) return; // 逐账户关闭
         const MoneyBalance* primary = PrimaryBalance(snap->balances);
         if (!primary || !primary->has_total) return;
         Decimal d = ParseDecimal(primary->total_raw);
         Decimal zero{}; zero.valid = true;
         if (!d.valid) return;
         char tb[32];
-        sprintf_s(tb, "%.2f", cfg_.notify.deepseek_threshold_cny);
+        sprintf_s(tb, "%.2f", eff_cny);
         Decimal thr = ParseDecimal(tb);
         char rearm_buf[32];
-        sprintf_s(rearm_buf, "%.2f", cfg_.notify.deepseek_threshold_cny + 2.0); // ¥2 滞回
+        sprintf_s(rearm_buf, "%.2f", eff_cny + 2.0); // ¥2 滞回
         Decimal rearm = ParseDecimal(rearm_buf);
         bool below = CompareDecimal(d, thr) <= 0;
         bool rearmed = CompareDecimal(d, rearm) > 0;
@@ -1259,7 +1616,7 @@ void App::OnNotifyThreshold(const AccountConfig& acc) {
         swprintf_s(buf, L"%s 余额 %hs，低于 %hs", name.c_str(),
                    FormatMoney(d, primary->currency).c_str(),
                    FormatMoney(thr, primary->currency).c_str());
-        Notify_(L"QuotaBar 余额提醒", buf);
+        Notify_(L"QuotaBar 余额提醒", buf, notify::ToastStyle::Silent);
     }
     // codex：无阈值提醒定义（百分比窗口仅参与重置检测）
 }
