@@ -18,6 +18,10 @@ assets/quota_bar.rc 的 APP_VER_S):构建 → 自测门禁 → 产 dist\QuotaBar
 (exe+README+RELEASE-NOTES+LICENSE);发布结论回写 README/RELEASE-NOTES。性能采样用后台脚本 60s×N 记录
 WorkingSet/PrivateMemory/CPU,结论回写 RELEASE-NOTES。
 
+发版(2026-12-05 起双平台):GitHub 与 GitCode 镜像(`CorN0r/QuotaBar`,本地远程名 `gitcode`)各发一份。
+tag 打在 `main` 可达的发版提交上;GitHub 用 `gh release`,GitCode 用已登录的 `gitcode` CLI
+(`release create` / `release upload`)。同一个 zip 传两边,步骤与坑见文末「2026-12-05」条。
+
 - 源文件全部 UTF-8 无 BOM,编译带 `/utf-8`;**`build.bat` 必须是 GBK + CRLF 编码**(cmd.exe 解析中文注释),不要重新存为 UTF-8,否则整批命令乱码报废。**禁止用 sed/任何文本工具改 build.bat**(2026-09-18 实测事故:MSYS2 sed -i 即使零命中也会把 GBK 中文替换成 `?`、CRLF 吞成 LF,cmd 逐行吞行首字符整批报废)——改它只用 Python 二进制读写或 GBK 感知编辑器。
 - **重新构建前先杀掉运行中的 `QuotaBar.exe`**(单实例持有 exe,直接 LNK1104)。
 - 代码目标是 **/W4 零警告**;新代码同样要零警告(依赖 `Log::WriteF` 模板定义在 `log.hpp`,改 log.cpp 时不要移回)。
@@ -541,6 +545,35 @@ README,并把全部在途改动提交。
   参数,调用方传窗口起点（下次重置 - 时长）,拟合不跨重置点。
 - **判读口径**:条上填充=剩余额度%,白色刻度=距重置剩余时间占比;顶栏「N 项临近耗尽」计的是
   WillDeplete + Tight,AheadOfPace 不计。修后真机:同一张卡显示红色「预计提前 4天11小时 耗尽」。
-- **未做**:周窗口的速率拟合仍用 2h 跨度（突发消耗时 ETA 偏敏感）;README 截图
-  `overview` / `quick-peek` 里 Antigravity 卡仍是修前的结论,发版前随版本号一起重拍。
+- **未做**:周窗口的速率拟合仍用 2h 跨度（突发消耗时 ETA 偏敏感）。（README 截图里修前的赛跑条
+  已于 2026-12-05 随 1.4.0 定稿重拍,见该日条目。）
 - 自测 +7 项（容差、三档分级、跨重置拟合、两窗取危急、同档保留主窗口）。
+
+## 2026-12-05 发版 1.4.0 与 GitCode 镜像
+
+- **GitCode 镜像**:`https://gitcode.com/CorN0r/QuotaBar`(公开,与 GitHub 同为 MIT),本地远程名
+  `gitcode`。本机 `gitcode` 命令是 npm 全局的 `atomgit-cli`,已登录 CorN0r(令牌在 CLI 自己的 config
+  里,`gitcode auth status` 可查);`git push gitcode` 走 Git 凭据管理器里 gitcode.com 的已存凭据。
+  `gitcode repo create <name> --public` 会在 `main` 上自动生成一笔只含占位 README 的「Initial commit」,
+  首次推送要带 `--force-with-lease=refs/heads/main:<那笔提交>` 把它换掉,之后都是普通快进推送。
+- **双平台发版顺序**:发版提交(版本资源 + RELEASE-NOTES + 截图)留在功能分支并推送 →
+  `gh pr merge <n> --merge`(与 PR #1/#2 同为 merge commit,不 squash)→ 轻量 tag 打在发版提交上 →
+  `gh release create <tag> <zip> --title "vX.Y.Z — 主题" --notes-file <正文>` →
+  `git push gitcode main <tag>` → `gitcode release create <tag> -R CorN0r/QuotaBar --title … --notes-file …`
+  → `gitcode release upload <tag> <zip> -R CorN0r/QuotaBar`。两边的 Release 正文取 RELEASE-NOTES 对应
+  小节(去掉二级标题,下接下载行与 SHA-256),zip 是同一个文件。
+- **打包前先定稿 RELEASE-NOTES**:`make_release.py` 把工作区的 README.md / RELEASE-NOTES.md 原样打进
+  zip,构建之后再改文字就得重新出包。
+- **README 截图重拍补记**(六张尺寸与 12-03 版逐一相同):主窗口先 `readme_shots.ps1 -Action move`
+  拉高再截——overview / reset-monitor 用 1700 高 + `-AutoBottom 48`;display-settings 拉到最大高
+  2110 截首屏、滚轮 40 格到底截第二帧,`readme_stitch.ps1` 默认参数得 offset 882 / 行差 0,再
+  `-AutoBottom 56`;account-inspector 用 1800 高的帧裁前 1530 行(原图在底部按钮上方裁断);
+  quick-peek 是浮层窗口本身(768×820);embedded-taskbar 是任务栏整高 96px、嵌入条两侧各留 4px。
+  点击坐标(200%,客户区像素):导航 额度看板 (673,48) / 重置监控 (907,48) / 显示与系统 (1114,48);
+  点卡片副标题 (322,332) 打开检查器。
+- **锁屏下只有 PrintWindow 可用**:工作站锁屏时 `CopyFromScreen` 得到全黑(日志出现「锁屏：暂停自动查询」
+  即可判定),而 `PrintWindow(flags=2)` 对主窗口、快览浮层照常出图。任务栏条改为
+  `PrintWindow(Shell_TrayWnd, flags=2)` 渲染整条任务栏后裁剪,锁屏下同样可用。嵌入条是
+  `Shell_TrayWnd` 的子窗口,`EnumWindows` 枚举不到(归档脚本按进程找顶层窗口,够不着它),要用
+  `FindWindowExW(Shell_TrayWnd, …, L"QuotaBarSlotWnd", …)`;快览浮层的开与收都是向它投
+  `WM_LBUTTONUP`。开浮层→截图→收起放在同一个进程里做,免得中途失焦收起。
