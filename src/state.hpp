@@ -13,10 +13,10 @@
 #include <string>
 #include <vector>
 #include "config.hpp" // AccountType（嵌入条/圆环条目的原厂图标取图键）
+#include "util.hpp"   // Decimal（昨日消耗结果结构按值持有）
 
 namespace qb {
 
-struct Decimal;
 int64_t CompareDecimal(const Decimal& a, const Decimal& b);
 
 enum class PeriodKind { Monthly, Weekly, Rolling, Other, Unknown };
@@ -61,6 +61,14 @@ struct MoneyBalance {
     std::string total_raw;                  // 服务端原始金额字符串（十进制）
     bool has_granted = false, has_topped = false;
     std::string granted_raw, topped_raw;
+    // 扩展语义（OpenRouter 等）：默认空 = 账户余额（DeepSeek）；
+    // "credits"=账户总余额（total_credits - total_usage）；
+    // "budget"=单 Key 剩余预算；"spend"=无上限 Key 的已用金额（本月/累计，不触发低余额告警）
+    std::string kind;
+    std::string spend_daily_raw;            // 服务端直出的今日消耗（十进制串；空=未提供）
+    std::string spend_weekly_raw;           // 服务端直出的本周消耗
+    std::string spend_monthly_raw;          // 服务端直出的本月消耗
+    std::string spend_total_raw;            // 服务端直出的累计消耗
     std::optional<bool> is_available;       // 账户可调用状态（服务端）
     bool availability_invalid = false;      // 金额字段非法
     int64_t observed_at_utc = 0;
@@ -132,9 +140,15 @@ struct EmbedRowItem {
     COLORREF name_color;
     std::vector<DisplaySegment> values; // 额度段（保色）；空=暂无值
     AccountType type = AccountType::Kimi; // 原厂图标替代名称时按类型取图（embed_brand_icons）
+    bool reset_soon = false;            // 任一主窗即将重置（周 ≤24h / 5h ≤30m）或有待发生 AIHOT 预告
+    bool weekly_reset_soon = false;     // 周窗 ≤24h 或有平台重置预告（醒目青色微光条）
+    std::wstring reset_badge;           // 悬停卡徽标："有重置预告" / "即将重置" / 空
+    std::wstring reset_tip;             // 悬停卡多行重置倒计时与预告文案
     bool operator==(const EmbedRowItem& o) const {
         return name == o.name && name_color == o.name_color && values == o.values &&
-               type == o.type;
+               type == o.type && reset_soon == o.reset_soon &&
+               weekly_reset_soon == o.weekly_reset_soon && reset_badge == o.reset_badge &&
+               reset_tip == o.reset_tip;
     }
 };
 struct DisplayOptions {
@@ -210,6 +224,8 @@ struct DetailWindowRow {
     std::wstring reset_text;     // "还有 3小时25分" / "已到期" / "到期未知"
     DetailTone tone = DetailTone::Neutral; // 值文本/环色（低额琥珀、耗尽红）
     float ring_percent = -1.0f;  // >=0 画状态环；-1 无比例语义（金额/次数只画轨道）
+    float time_left_pct = -1.0f; // >=0 距离重置剩余时间占窗口总时长比例(0..100)；<0 未知
+    int64_t reset_left_sec = 0;  // >0 距下次重置剩余秒数；0 未知或已到期
 };
 // ---------- 续航 vs 重置 时间赛跑结论（P0.1，纯函数 selftest 覆盖） ----------
 // AheadOfPace：无速率可用、但消耗进度明显快于时间进度（介于"略快"与"紧绷"之间）。
@@ -333,6 +349,25 @@ DepletionEstimate EstimateDepletion(const std::vector<UsageSample>& samples,
 // 今日消耗（余额差分：今日 0 点（本地时区）前最后样本 与 最新样本 之差）。
 // 净增加（充值污染）→ false 不显示。spend_raw 输出两位小数十进制串。
 bool TodaySpend(const BalanceHistory& b, int64_t now_utc, std::string& spend_raw);
+
+// 昨日消耗结果（每日余额日报用；全精度 Decimal，展示前由 FormatMoney 格式化）。
+struct YesterdaySpendResult {
+    bool has_data = false;          // 是否有足够样本计算昨日消耗
+    bool partial = false;           // 仅覆盖昨日部分时段（无昨日 0 点前有效基线）
+    bool recharged = false;         // 昨日期间检测到余额上升（充值或周期预算重置）
+    int64_t coverage_start_utc = 0; // partial=true 时，昨日首个采样时刻（UTC 秒）
+    Decimal spend{};                // 昨日总消耗（>=0，全精度 Decimal）
+    Decimal recharged_amount{};     // 期间余额增加总额（recharged=true 时 >0）
+};
+
+// 昨日消耗（本地时区 [昨日 00:00, 今日 00:00] 逐段累加；纯函数，selftest 覆盖）。
+// 窗口取 [昨日 0 点前最后有效样本, 今日 0 点前最后有效样本]，连续多日无缝衔接、不重不漏：
+//  - spend_counter=false（默认）：余额类（DeepSeek / OpenRouter credits·budget），
+//    逐段下降累加为消耗、逐段上升记为充值（跨充值仍可算出消耗）；
+//  - spend_counter=true：累计消耗类（OpenRouter 无上限 Key kind=="spend"），
+//    逐段上升累加为消耗、回落视为周期重置并计入重置后新增。
+YesterdaySpendResult ComputeYesterdaySpend(const BalanceHistory& b, int64_t now_utc,
+                                           bool spend_counter = false);
 
 // 该账户是否有可绘趋势（≥2 个样本）；卡片布局与 BuildDetailCards 共用同一判定。
 bool AccountHasTrend(const UsageHistory& hist, const AccountConfig& acc,

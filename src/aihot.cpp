@@ -1,6 +1,7 @@
 #include "aihot.hpp"
 #include "http.hpp"
 #include "json.hpp"
+#include "state.hpp"
 #include "util.hpp"
 #include <algorithm>
 #include <charconv>
@@ -214,10 +215,130 @@ int64_t UpdateAihotResetFeed(AihotResetFeed& feed, const HttpResponse& response,
     return interval;
 }
 
-AihotPendingNotice MakeAihotPendingNotice(const AihotResetSource& source, const AihotResetEvent& event) {
+AihotPendingNotice MakeAihotPendingNotice(const AihotResetSource& source, const AihotResetEvent& event,
+                                          std::string_view quota_hint) {
+    std::string body = ClipNoticeField(event.label) + "\n" + ClipNoticeField(event.time_text) +
+                       "\n" + ClipNoticeField(event.scope);
+    const std::string hint = ClipNoticeField(Trim(quota_hint));
+    if (!hint.empty()) body += "\n" + hint;
     return {NoticeKey(source, event), WideToUtf8(source.name) + " · AIHOT 重置预告",
-            ClipNoticeField(event.label) + "\n" + ClipNoticeField(event.time_text) + "\n" +
-                ClipNoticeField(event.scope)};
+            std::move(body)};
+}
+
+std::optional<AccountType> AihotSourceAccountType(std::string_view slug) {
+    if (slug == "codex") return AccountType::Codex;
+    if (slug == "antigravity") return AccountType::Antigravity;
+    return std::nullopt;
+}
+
+bool ShouldNotifyAihotSource(const AihotResetSource& source, const std::vector<AccountView>& accounts) {
+    const auto type = AihotSourceAccountType(source.slug);
+    if (!type) return false;
+    for (const auto& av : accounts) {
+        if (av.cfg && av.cfg->enabled && av.cfg->type == *type) return true;
+    }
+    return false;
+}
+
+std::string FormatAihotAccountQuotaHint(const AihotResetSource& source,
+                                        const std::vector<AccountView>& accounts) {
+    const auto type = AihotSourceAccountType(source.slug);
+    if (!type) return {};
+
+    auto fmt_pct = [](const QuotaWindow& w) -> std::string {
+        if (w.remaining_percent == 0 && w.tiny_positive) return "<1%";
+        return std::to_string(w.remaining_percent) + "%";
+    };
+    auto find_known = [](const ProviderSnapshot& snap, const char* key) -> const QuotaWindow* {
+        for (const auto& w : snap.windows) {
+            if (w.availability == Availability::Known && w.remaining_percent >= 0 &&
+                w.stable_key == key) {
+                return &w;
+            }
+        }
+        return nullptr;
+    };
+
+    for (const auto& av : accounts) {
+        if (!av.cfg || !av.snap || !av.cfg->enabled || av.cfg->type != *type) continue;
+        const ProviderSnapshot& s = *av.snap;
+        if (s.status == FetchStatus::Unconfigured || s.last_success_at_utc == 0) continue;
+
+        if (*type == AccountType::Codex) {
+            const QuotaWindow* w7 = find_known(s, "codex_7d");
+            const QuotaWindow* w5 = find_known(s, "codex_5h");
+            const QuotaWindow* w = w7 ? w7 : w5;
+            if (!w) continue;
+            const bool is_week = (w == w7);
+            const char* wname = is_week ? "周" : "5h ";
+            if (w->remaining_percent == 0 && !w->tiny_positive) {
+                return std::string("当前") + wname + "额度已耗尽，重置后即可恢复";
+            }
+            if (w->remaining_percent >= 100) {
+                return std::string("当前") + wname + "余 100%，可趁重置前使用";
+            }
+            return std::string("当前") + wname + "余 " + fmt_pct(*w) + "，可趁重置前用完";
+        }
+
+        if (*type == AccountType::Antigravity) {
+            const QuotaWindow* wg = find_known(s, "ag_week");
+            if (!wg) wg = find_known(s, "ag_5h");
+            const QuotaWindow* w3 = find_known(s, "ag_3p_week");
+            if (!w3) w3 = find_known(s, "ag_3p_5h");
+            if (!wg && !w3) continue;
+
+            const bool wg_exhausted = wg && wg->remaining_percent == 0 && !wg->tiny_positive;
+            const bool w3_exhausted = w3 && w3->remaining_percent == 0 && !w3->tiny_positive;
+            if (wg && w3) {
+                const bool wg_wk = wg->stable_key == "ag_week";
+                const bool w3_wk = w3->stable_key == "ag_3p_week";
+                std::string out = "当前 Gemini " + std::string(wg_wk ? "周余 " : "5h余 ") +
+                                  fmt_pct(*wg) + " · Claude/GPT " +
+                                  std::string(w3_wk ? "周余 " : "5h余 ") + fmt_pct(*w3);
+                if (wg_exhausted && w3_exhausted) {
+                    out += "，重置后即可恢复";
+                } else {
+                    out += "，可趁重置前用完";
+                }
+                return out;
+            }
+            const QuotaWindow* only = wg ? wg : w3;
+            const char* pname = wg ? "Gemini " : "Claude/GPT ";
+            const bool is_wk =
+                only->stable_key == "ag_week" || only->stable_key == "ag_3p_week";
+            const char* wname = is_wk ? "周" : "5h ";
+            if (only->remaining_percent == 0 && !only->tiny_positive) {
+                return std::string("当前 ") + pname + wname + "额度已耗尽，重置后即可恢复";
+            }
+            if (only->remaining_percent >= 100) {
+                return std::string("当前 ") + pname + wname + "余 100%，可趁重置前使用";
+            }
+            return std::string("当前 ") + pname + wname + "余 " + fmt_pct(*only) +
+                   "，可趁重置前用完";
+        }
+    }
+    return {};
+}
+
+std::optional<AihotResetEvent> FindActiveAihotAnnouncement(const AihotResetFeeds& feeds,
+                                                           AccountType type, int64_t now_utc) {
+    for (size_t i = 0; i < kAihotResetSources.size() && i < feeds.size(); ++i) {
+        const auto stype = AihotSourceAccountType(kAihotResetSources[i].slug);
+        if (!stype || *stype != type) continue;
+        const auto& feed = feeds[i];
+        if (!feed.snapshot) return std::nullopt;
+        const AihotResetEvent* best = nullptr;
+        for (const auto& ev : feed.snapshot->events) {
+            if (ev.status != AihotResetStatus::Announced || ev.window_end_utc <= now_utc ||
+                ev.id.empty()) {
+                continue;
+            }
+            if (!best || ev.window_end_utc < best->window_end_utc) best = &ev;
+        }
+        if (best) return *best;
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 std::vector<AihotResetEvent> TakeNewAihotAnnouncements(const AihotResetSource& source,

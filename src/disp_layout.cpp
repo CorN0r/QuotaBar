@@ -53,6 +53,8 @@ DispLayout ComputeDispLayout(const DispPageIn& in, const RECT& content, int dpi,
     L.adv_open = in.adv_open;
     L.reset_opts_visible = in.reset_reminder;
     L.thr_visible = in.notify_enabled;
+    L.agent_opts_visible = in.agent_enabled;
+    L.daily_report_opts_visible = in.agent_enabled && in.daily_report_enabled;
     L.pos_visible = L.hud_on;
     L.fine_slider_visible = L.embed || L.rings || (L.free && L.snap);
     L.show_brand_color = L.hud_on && !(L.embed && in.embed_brand_icons);
@@ -214,7 +216,7 @@ DispLayout ComputeDispLayout(const DispPageIn& in, const RECT& content, int dpi,
     if (L.reset_opts_visible) {
         RECT r = row(48);
         L.row_reset_trig = r;
-        L.reset_trig_seg = RECT{rx - LS(264), r.top + LS(10), rx, r.top + LS(38)};
+        L.reset_trig_seg = RECT{rx - LS(304), r.top + LS(10), rx, r.top + LS(38)};
         r = row(48);
         L.row_reset_mode = r;
         L.reset_mode_seg = RECT{rx - LS(264), r.top + LS(10), rx, r.top + LS(38)};
@@ -236,6 +238,35 @@ DispLayout ComputeDispLayout(const DispPageIn& in, const RECT& content, int dpi,
         r = row(48);
         L.thr_d = r;
         mk_stepper(r, L.thr_d_dec, L.thr_d_val, L.thr_d_inc);
+    }
+    {
+        RECT r = row(48);
+        L.row_agent = r;
+        L.agent_toggle = RECT{rx - LS(44), r.top + LS(12), rx, r.top + LS(36)};
+        L.agent_test_btn = RECT{L.agent_toggle.left - LS(12) - LS(76), r.top + LS(10),
+                                L.agent_toggle.left - LS(12), r.top + LS(38)};
+    }
+    if (L.agent_opts_visible) {
+        RECT r = row(48);
+        L.row_agent_target = r;
+        // 目标名比数值宽（「企业微信 (wecom)」）：值区放宽到 130 DIP，步进键相应左移
+        L.agent_target_inc = RECT{rx - LS(28), r.top + LS(10), rx, r.top + LS(38)};
+        L.agent_target_dec = RECT{rx - LS(196), r.top + LS(10), rx - LS(168), r.top + LS(38)};
+        L.agent_target_val = RECT{rx - LS(164), r.top, rx - LS(34), r.bottom};
+        r = row(48);
+        L.row_agent_prio = r;
+        L.agent_prio_seg = RECT{rx - LS(180), r.top + LS(10), rx, r.top + LS(38)};
+        r = row(48);
+        L.row_daily_report = r;
+        L.daily_report_toggle = RECT{rx - LS(44), r.top + LS(12), rx, r.top + LS(36)};
+        L.daily_report_send_btn = RECT{L.daily_report_toggle.left - LS(12) - LS(76), r.top + LS(10),
+                                       L.daily_report_toggle.left - LS(12), r.top + LS(38)};
+        if (L.daily_report_opts_visible) {
+            r = row(48);
+            L.row_daily_hour = r;
+            mk_stepper(r, L.daily_hour_dec, L.daily_hour_val, L.daily_hour_inc);
+        }
+        L.agent_hint = row(22);
     }
     end_card();
 
@@ -293,6 +324,14 @@ DispLayout ComputeDispLayout(const DispPageIn& in, const RECT& content, int dpi,
     shift(L.row_notify); shift(L.notify_toggle);
     shift(L.thr_k); shift(L.thr_k_dec); shift(L.thr_k_val); shift(L.thr_k_inc);
     shift(L.thr_d); shift(L.thr_d_dec); shift(L.thr_d_val); shift(L.thr_d_inc);
+    shift(L.row_agent); shift(L.agent_test_btn); shift(L.agent_toggle);
+    shift(L.row_agent_target); shift(L.agent_target_dec); shift(L.agent_target_val);
+    shift(L.agent_target_inc);
+    shift(L.row_agent_prio); shift(L.agent_prio_seg);
+    shift(L.row_daily_report); shift(L.daily_report_send_btn); shift(L.daily_report_toggle);
+    shift(L.row_daily_hour); shift(L.daily_hour_dec); shift(L.daily_hour_val);
+    shift(L.daily_hour_inc);
+    shift(L.agent_hint);
     shift(L.row_auto); shift(L.auto_toggle);
     shift(L.row_hotkey); shift(L.hotkey_toggle);
     shift(L.row_clear); shift(L.clear_btn);

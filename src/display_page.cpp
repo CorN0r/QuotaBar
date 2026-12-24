@@ -5,6 +5,8 @@
 #include "provider_icons.hpp"
 #include "providers.hpp"
 #include "util.hpp"
+#include <objidl.h>
+#include <gdiplus.h>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -61,6 +63,8 @@ DispLayout ComputeDisp(const RECT& content) {
     in.mode = g_draft.cfg.display.mode;
     in.notify_enabled = g_draft.cfg.notify.enabled;
     in.reset_reminder = g_draft.cfg.notify.reset_reminder;
+    in.agent_enabled = g_draft.cfg.notify.agent_enabled;
+    in.daily_report_enabled = g_draft.cfg.notify.daily_report_enabled;
     in.snap = g_draft.cfg.display.bar_snap;
     in.embed_brand_icons = g_draft.cfg.display.embed_brand_icons;
     in.adv_open = g_disp_adv_open;
@@ -70,31 +74,86 @@ DispLayout ComputeDisp(const RECT& content) {
 
 void SyncDraftDisplay(const DisplayConfig& disp) { g_draft.cfg.display = disp; }
 
-// ---------- 所见即所得迷你 Win11 任务栏实时沙箱预览 ----------
+// ---------- 所见即所得迷你 Win11 极光桌面与任务栏实时沙箱预览 ----------
 static void PaintMiniTaskbarSandbox(HDC m, App* app, const RECT& box, const DisplayConfig& dc) {
-    // 背景：柔和桌面壁纸渐变感（按文字色模式或当前主题自动衬托反差）
     const bool dark_bar = dc.text_color_mode == 1
                               ? true
                               : (dc.text_color_mode == 2 ? false : theme::UiIsDark());
-    const COLORREF desk_bg = dark_bar ? RGB(0x0D, 0x15, 0x26) : RGB(0xD8, 0xE5, 0xF5);
-    const COLORREF bar_bg = dark_bar ? RGB(0x16, 0x1D, 0x2B) : RGB(0xEE, 0xF3, 0xFA);
-    const COLORREF bar_bd = dark_bar ? RGB(0x2C, 0x36, 0x4A) : RGB(0xC5, 0xD2, 0xE4);
+    const COLORREF desk_bg = dark_bar ? RGB(0x0B, 0x11, 0x20) : RGB(0xD8, 0xE6, 0xF8);
+    const COLORREF bar_bg = dark_bar ? RGB(0x13, 0x18, 0x24) : RGB(0xF1, 0xF5, 0xFC);
+    const COLORREF bar_bd = dark_bar ? RGB(0x2D, 0x36, 0x4A) : RGB(0xC5, 0xD2, 0xE4);
     const COLORREF bar_fg = dark_bar ? RGB(0xF1, 0xF5, 0xF9) : RGB(0x18, 0x20, 0x2E);
     const COLORREF bar_mut = dark_bar ? RGB(0x8A, 0x97, 0xAD) : RGB(0x5E, 0x6B, 0x80);
 
-    FillRr(m, box, 12, desk_bg);
-    StrokeRr(m, box, 12, theme::kSCardBorder, 200, 1.0f);
+    // Win11 极光壁纸柔光背景 + 底部毛玻璃任务栏
+    {
+        theme::EnsureGdiplus();
+        Gdiplus::Graphics g(m);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        const float bx = (float)box.left, by = (float)box.top;
+        const float bw = (float)(box.right - box.left), bh = (float)(box.bottom - box.top);
+        const float rad = (float)LS(12);
+        const float d = rad * 2.0f;
+        Gdiplus::GraphicsPath clip;
+        clip.AddArc(bx, by, d, d, 180.0f, 90.0f);
+        clip.AddArc(bx + bw - d, by, d, d, 270.0f, 90.0f);
+        clip.AddArc(bx + bw - d, by + bh - d, d, d, 0.0f, 90.0f);
+        clip.AddArc(bx, by + bh - d, d, d, 90.0f, 90.0f);
+        clip.CloseFigure();
 
-    // 左上角轻标签：实时效果预览
-    Txt(m, RECT{box.left + LS(12), box.top + LS(6), box.left + LS(180), box.top + LS(22)},
-        L"实时桌面 / 任务栏预览", theme::TypeSize::Mini, true, bar_mut, 0, 1);
+        Gdiplus::LinearGradientBrush wbg(
+            Gdiplus::PointF(bx, by), Gdiplus::PointF(bx, by + bh),
+            dark_bar ? Gdiplus::Color(255, 14, 22, 42) : Gdiplus::Color(255, 214, 232, 252),
+            dark_bar ? Gdiplus::Color(255, 9, 14, 27) : Gdiplus::Color(255, 226, 234, 250));
+        g.FillPath(&wbg, &clip);
 
-    // 底部 38 DIP Win11 模拟任务栏条
+        // 两团柔和 Win11 Bloom 极光漫射晕（右上方青蓝 + 左下方靛紫）
+        Gdiplus::GraphicsState st = g.Save();
+        g.SetClip(&clip, Gdiplus::CombineModeIntersect);
+        auto draw_bloom = [&](float cx, float cy, float rx, float ry, BYTE a, BYTE r, BYTE gr, BYTE b) {
+            Gdiplus::GraphicsPath ep;
+            ep.AddEllipse(cx - rx, cy - ry, rx * 2.0f, ry * 2.0f);
+            Gdiplus::PathGradientBrush pgb(&ep);
+            pgb.SetCenterPoint(Gdiplus::PointF(cx, cy));
+            pgb.SetCenterColor(Gdiplus::Color(a, r, gr, b));
+            Gdiplus::Color s(0, r, gr, b);
+            int n = 1;
+            pgb.SetSurroundColors(&s, &n);
+            g.FillPath(&pgb, &ep);
+        };
+        draw_bloom(bx + bw * 0.72f, by + bh * 0.24f, bw * 0.34f, bh * 0.65f,
+                   dark_bar ? 62 : 70, 56, 189, 248);
+        draw_bloom(bx + bw * 0.30f, by + bh * 0.52f, bw * 0.30f, bh * 0.58f,
+                   dark_bar ? 52 : 60, 129, 140, 248);
+        draw_bloom(bx + bw * 0.54f, by + bh * 0.16f, bw * 0.22f, bh * 0.45f,
+                   dark_bar ? 36 : 42, 75, 247, 212);
+
+        // 底部 38 DIP 模拟 Win11 毛玻璃任务栏（保留圆角裁切）
+        const float bar_h = (float)LS(38);
+        Gdiplus::SolidBrush tbr(dark_bar ? Gdiplus::Color(228, 17, 22, 33)
+                                         : Gdiplus::Color(232, 242, 246, 252));
+        g.FillRectangle(&tbr, bx, by + bh - bar_h, bw, bar_h);
+        Gdiplus::Pen rim(dark_bar ? Gdiplus::Color(48, 255, 255, 255)
+                                  : Gdiplus::Color(34, 15, 23, 42),
+                         1.0f);
+        g.DrawLine(&rim, bx, by + bh - bar_h + 0.5f, bx + bw, by + bh - bar_h + 0.5f);
+        g.Restore(st);
+
+        Gdiplus::Pen border(dark_bar ? Gdiplus::Color(34, 255, 255, 255)
+                                     : Gdiplus::Color(30, 15, 23, 42),
+                            1.0f);
+        g.DrawPath(&border, &clip);
+    }
+
+    // 右上角轻玻璃标识胶囊（取代左上角开发调试感文案）
+    {
+        RECT tag = RC(box.right - LS(94), box.top + LS(8), LS(84), LS(18));
+        FillRr(m, tag, 9, dark_bar ? RGB(0x16, 0x1E, 0x30) : RGB(0xE8, 0xF0, 0xFA), 210);
+        Txt(m, tag, L"Win11 实时模拟", theme::TypeSize::Mini, false, bar_mut, 1, 1);
+    }
+
     const int bar_h = LS(38);
     RECT bar{box.left + LS(1), box.bottom - bar_h, box.right - LS(1), box.bottom - LS(1)};
-    SetDCBrushColor(m, bar_bg);
-    FillRect(m, &bar, (HBRUSH)GetStockObject(DC_BRUSH));
-    HLinePx(m, bar.left, bar.right, bar.top, bar_bd);
 
     // 模拟 Win11 开始按钮（四宫格蓝块）+ 几个居中应用图标占位
     const int mid_x = (bar.left + bar.right) / 2;
@@ -265,20 +324,21 @@ static void PaintMiniTaskbarSandbox(HDC m, App* app, const RECT& box, const Disp
         RECT col{sx, bar.top + LS(3), sx + cw, bar.bottom - LS(3)};
         if (dc.embed_show_names) {
             if (dc.embed_brand_icons && ProviderIconReady(slots[i].type)) {
-                const int isz = LS(13);
+                const int isz = LS(14);
                 DrawProviderIcon(m, slots[i].type,
-                                 RC((col.left + col.right - isz) / 2, col.top + LS(1), isz, isz));
+                                 RC((col.left + col.right - isz) / 2, col.top + LS(1), isz, isz),
+                                 dark_bar);
             } else {
                 COLORREF nc = dc.brand_color_names ? ProviderOpsOf(slots[i].type).brand_color
                                                    : bar_fg;
                 Txt(m, RECT{col.left, col.top, col.right, col.top + LS(15)}, slots[i].name.c_str(),
                     theme::TypeSize::Mini, false, nc, 1, 1);
             }
-            Txt(m, RECT{col.left, col.top + LS(15), col.right, col.bottom},
-                slots[i].val_win.c_str(), theme::TypeSize::Mini, true, slots[i].val_color, 1, 1);
+            DrawMixedMono(m, RECT{col.left, col.top + LS(16), col.right, col.bottom},
+                          slots[i].val_win, theme::TypeSize::Mini, true, slots[i].val_color, 1);
         } else {
-            Txt(m, col, slots[i].val_win.c_str(), theme::TypeSize::Mini, true, slots[i].val_color,
-                1, 1);
+            DrawMixedMono(m, col, slots[i].val_win, theme::TypeSize::Mini, true, slots[i].val_color,
+                          1);
         }
         sx += cw + LS(4);
     }
@@ -295,25 +355,30 @@ void PaintDisplay(HDC m, App* app, const RECT& content, HWND h) {
     const int slot = g_draft.slot;
     const bool arranging = app && app->IsArrangeMode();
 
-    // 页头（固定）
-    int x0 = content.left, y0 = content.top;
-    Txt(m, RC(x0, y0, LS(300), LS(28)), L"显示与系统", theme::TypeSize::Num, true,
+    // 页头与下方 660 DIP 居中设置列严格共享同一左对齐基准线（修复 Grid Break）
+    const int cw_full = content.right - content.left;
+    const int col_w = std::min(cw_full - LS(4), LS(660));
+    const int x0 = content.left + std::max(0, (cw_full - col_w) / 2);
+    const int y0 = content.top;
+    Txt(m, RC(x0, y0, std::min(col_w, LS(320)), LS(28)), L"显示与系统", theme::TypeSize::Num, true,
         theme::kSOnSurf, 0, 0);
-    Txt(m, RC(x0, y0 + LS(28), LS(500), LS(16)), L"所见即所得 · 所有更改实时生效并自动保存",
-        theme::TypeSize::Cap, false, theme::kSOnSurfVar, 0, 0);
+    Txt(m, RC(x0, y0 + LS(28), std::min(col_w, LS(500)), LS(16)),
+        L"所见即所得 · 所有更改实时生效并自动保存", theme::TypeSize::Cap, false, theme::kSOutline,
+        0, 0);
 
     const RECT vp{content.left, content.top + LS(50), content.right, content.bottom};
     SaveDC(m);
     IntersectClipRect(m, vp.left, vp.top, vp.right, vp.bottom);
 
+    const bool dark = theme::UiIsDark();
     auto SecTitle = [&](const RECT& rc, const wchar_t* t) {
         if (rc.bottom <= rc.top) return;
         Txt(m, rc, t, theme::TypeSize::Body, true, theme::kSOnSurfVar, 0, 1);
     };
     auto CardBg = [&](const RECT& card) {
         if (card.bottom <= card.top) return;
-        FillRr(m, card, 12, theme::kSSurf);
-        StrokeRr(m, card, 12, theme::kSCardBorder, 180, 1.0f);
+        DrawObsidianCard(m, card, LS(14), dark, PtInRect(&card, g_cursor_pt) != FALSE, 0, false,
+                         g_cursor_pt);
     };
     auto RowLabel = [&](const RECT& row, const wchar_t* t, bool dim = false) {
         Txt(m, RECT{row.left + LS(18), row.top, row.right - LS(16), row.bottom}, t,
@@ -321,22 +386,11 @@ void PaintDisplay(HDC m, App* app, const RECT& content, HWND h) {
     };
     auto Sep = [&](const RECT& prev_row, int left_inset = 18) {
         HLinePx(m, prev_row.left + LS(left_inset), prev_row.right - LS(16), prev_row.bottom,
-                Blend(theme::kSOutlineVar, theme::kSSurf, 120));
+                dark ? RGB(0x21, 0x27, 0x35) : theme::kSBorderSoft);
     };
     auto Seg = [&](const RECT& box, int cells, int sel, int id_base,
                    const wchar_t* const* names) {
-        FillRr(m, box, 8, theme::kSSurfLow2);
-        const int bw = (box.right - box.left - LS(4)) / cells;
-        for (int i = 0; i < cells; ++i) {
-            RECT cell{box.left + LS(2) + i * bw, box.top + LS(2),
-                      box.left + LS(2) + (i + 1) * bw, box.bottom - LS(2)};
-            if (i == cells - 1) cell.right = box.right - LS(2);
-            const bool on = i == sel;
-            if (on) FillRr(m, cell, 6, theme::kSPrimCont);
-            Txt(m, cell, names[i], theme::TypeSize::Cap, on,
-                on ? theme::kSOnPrimCont : theme::kSOnSurfVar, 1, 1);
-            AddHit(cell, id_base + i);
-        }
+        DrawFrostedSeg(m, box, cells, sel, id_base, names);
     };
 
     int sec_i = 0;
@@ -355,43 +409,52 @@ void PaintDisplay(HDC m, App* app, const RECT& content, HWND h) {
             bool rec;
         };
         static const PresetInfo kP[3] = {
-            {L"极简纯数", L"单行纯数字 · 极省宽度", false},
-            {L"图标标准", L"原厂图标 + 5h/周标签", true},
-            {L"圆环仪表", L"任务栏上方高对比环", false},
+            {L"极简纯数", L"任务栏内嵌 · 单行数字极省宽", false},
+            {L"图标标准", L"任务栏内嵌 · 图标 + 5h/7d", true},
+            {L"圆环仪表", L"悬浮任务栏上方 · 高对比圆环", false},
         };
         const int active_p = ui::ActiveDensityPresetIdx(d.display);
         for (int i = 0; i < 3; ++i) {
             const RECT& pr = L.preset[i];
             const bool sel = active_p == i;
             const bool hot = Hot(kWPreset0 + i);
-            FillRr(m, pr, 10,
-                   sel ? Blend(theme::kSPrimCont, theme::kSSurfLow2, 48)
-                       : (hot ? theme::kSSurfHigh : theme::kSInset));
-            StrokeRr(m, pr, 10, sel ? theme::kSPrimary : theme::kSCardBorder, sel ? 230 : 170,
-                     sel ? 1.4f : 1.0f);
-            Txt(m, RECT{pr.left + LS(12), pr.top + LS(12), pr.right - LS(36), pr.top + LS(32)},
-                kP[i].name, theme::TypeSize::Body, true, sel ? theme::kSPrimary : theme::kSOnSurf,
-                0, 1);
+            FillRr(m, pr, 11,
+                   sel ? Blend(theme::kSPrimary, dark ? RGB(0x11, 0x16, 0x22) : theme::kSSurf, 34)
+                       : (hot ? (dark ? RGB(0x20, 0x26, 0x35) : theme::kSSurfHigh)
+                              : (dark ? RGB(0x0E, 0x12, 0x1B) : theme::kSInset)));
+            StrokeRr(m, pr, 11,
+                     sel ? theme::kSPrimary : (dark ? RGB(0x25, 0x2B, 0x3A) : theme::kSCardBorder),
+                     sel ? 225 : 170, sel ? 1.3f : 1.0f);
+            Txt(m, RECT{pr.left + LS(12), pr.top + LS(11), pr.right - LS(36), pr.top + LS(31)},
+                kP[i].name, theme::TypeSize::Body, true, theme::kSOnSurf, 0, 1);
             if (sel) {
                 Icon(m, IcCheck, RC(pr.right - LS(26), pr.top + LS(14), LS(14), LS(14)),
                      theme::kSPrimary, 255, 1.8f);
             } else if (kP[i].rec) {
                 RECT rb = RC(pr.right - LS(44), pr.top + LS(13), LS(34), LS(17));
-                FillRr(m, rb, 4, Blend(theme::kSPrimary, theme::kSSurf, 45));
+                FillRr(m, rb, 5, Blend(theme::kSPrimary, theme::kSSurf, 42));
                 Txt(m, rb, L"推荐", theme::TypeSize::Mini, true, theme::kSPrimary, 1, 1);
             }
             Txt(m, RECT{pr.left + LS(12), pr.top + LS(36), pr.right - LS(10), pr.bottom - LS(8)},
-                kP[i].desc, theme::TypeSize::Mini, false, theme::kSOutline, 0, 1);
+                kP[i].desc, theme::TypeSize::Mini, false,
+                sel ? theme::kSOnSurfVar : theme::kSOutline, 0, 1);
             AddHit(pr, kWPreset0 + i);
         }
     }
     HLinePx(m, L.hud_row.left + LS(18), L.hud_row.right - LS(16), L.hud_row.top,
-            Blend(theme::kSOutlineVar, theme::kSSurf, 120));
-    RowLabel(L.hud_row, L"桌面 / 任务栏常驻显示 · 关闭后仅保留系统托盘");
+            dark ? RGB(0x21, 0x27, 0x35) : theme::kSBorderSoft);
+    // 两行标准结构：主标题 + 灰色辅助说明
+    Txt(m, RECT{L.hud_row.left + LS(18), L.hud_row.top + LS(6), L.hud_toggle.left - LS(12),
+                L.hud_row.top + LS(25)},
+        L"桌面 / 任务栏常驻显示", theme::TypeSize::Body, true, theme::kSOnSurf, 0, 1);
+    Txt(m, RECT{L.hud_row.left + LS(18), L.hud_row.top + LS(25), L.hud_toggle.left - LS(12),
+                L.hud_row.bottom - LS(4)},
+        L"关闭后仅保留系统托盘图标与 Alt+Q 快览", theme::TypeSize::Mini, false, theme::kSOutline,
+        0, 1);
     DrawToggle(m, L.hud_toggle, L.hud_on, theme::kSPrimCont, kWHudToggle);
     if (L.hud_on) {
         Sep(L.hud_row);
-        RowLabel(L.mode_row, L"显示形态");
+        RowLabel(L.mode_row, L"自定义显示形态");
         static const wchar_t* const mnames[3] = {kHudModes[0].t, kHudModes[1].t, kHudModes[2].t};
         int msel = L.free ? 1 : (L.rings ? 2 : 0);
         Seg(L.mode_seg, 3, msel, kWMode0, mnames);
@@ -482,7 +545,7 @@ void PaintDisplay(HDC m, App* app, const RECT& content, HWND h) {
             DrawToggle(m, L.embname_toggle, d.display.embed_show_names, theme::kSSecondary,
                        kWEmbNames);
             Sep(L.embname_label);
-            RowLabel(L.embwin_label, L"嵌入条窗口标签 · 5h / 周");
+            RowLabel(L.embwin_label, L"嵌入条窗口标签 · 5h / 7d");
             DrawToggle(m, L.embwin_toggle, d.display.embed_show_windows, theme::kSSecondary,
                        kWEmbWindows);
             Sep(L.embwin_label);
@@ -498,18 +561,33 @@ void PaintDisplay(HDC m, App* app, const RECT& content, HWND h) {
         CardBg(L.card[sec_i]);
         ++sec_i;
         {
-            wchar_t summary[64];
-            if (L.embed) swprintf_s(summary, L"当前偏移 %+d DIP", slot);
-            else if (L.rings) swprintf_s(summary, L"任务栏上方 · 偏移 %+d DIP", d.display.bar_snap_x_dip);
-            else if (d.display.bar_snap) swprintf_s(summary, L"已吸附任务栏 · 偏移 %+d DIP", d.display.bar_snap_x_dip);
-            else swprintf_s(summary, L"桌面自由定位 (%d, %d)", d.display.free_pos_x_dip, d.display.free_pos_y_dip);
-            Txt(m, RECT{L.pos_action_row.left + LS(18), L.pos_action_row.top + LS(8),
-                        L.arrange_btn.left - LS(10), L.pos_action_row.top + LS(28)},
-                arranging ? L"正在屏幕上拖动定位…" : L"屏幕直觉定位", theme::TypeSize::Body, true,
+            wchar_t chip_txt[48];
+            if (L.embed) swprintf_s(chip_txt, L"偏移 %+d DIP", slot);
+            else if (L.rings) swprintf_s(chip_txt, L"偏移 %+d DIP", d.display.bar_snap_x_dip);
+            else if (d.display.bar_snap) swprintf_s(chip_txt, L"吸附 %+d DIP", d.display.bar_snap_x_dip);
+            else swprintf_s(chip_txt, L"%d, %d", d.display.free_pos_x_dip, d.display.free_pos_y_dip);
+            const wchar_t* pos_title = arranging ? L"正在屏幕上拖动定位…" : L"屏幕直觉定位";
+            const int ptl = L.pos_action_row.left + LS(18);
+            const int ptw = (int)Measure(m, pos_title, theme::TypeSize::Body, true,
+                                         arranging ? theme::kSPrimary : theme::kSOnSurf)
+                                .cx;
+            Txt(m, RECT{ptl, L.pos_action_row.top + LS(8),
+                        std::min((int)L.arrange_btn.left - LS(10), ptl + ptw + LS(4)),
+                        L.pos_action_row.top + LS(28)},
+                pos_title, theme::TypeSize::Body, true,
                 arranging ? theme::kSPrimary : theme::kSOnSurf, 0, 1);
-            Txt(m, RECT{L.pos_action_row.left + LS(18), L.pos_action_row.top + LS(28),
-                        L.arrange_btn.left - LS(10), L.pos_action_row.bottom - LS(6)},
-                summary, theme::TypeSize::Mini, false, theme::kSOutline, 0, 1, theme::kFontMono);
+            const int cw = MeasureMixedMono(m, chip_txt, theme::TypeSize::Mini, false) + LS(14);
+            if (!arranging && ptl + ptw + LS(10) + cw < L.arrange_btn.left - LS(8)) {
+                RECT cr{ptl + ptw + LS(10), L.pos_action_row.top + LS(9),
+                        ptl + ptw + LS(10) + cw, L.pos_action_row.top + LS(27)};
+                FillRr(m, cr, 9, dark ? RGB(0x21, 0x26, 0x33) : theme::kSInset);
+                StrokeRr(m, cr, 9, dark ? RGB(0x2E, 0x36, 0x48) : theme::kSBorderSoft, 160, 1.0f);
+                DrawMixedMono(m, cr, chip_txt, theme::TypeSize::Mini, false, theme::kSOnSurfVar, 1);
+            }
+            Txt(m, RECT{ptl, L.pos_action_row.top + LS(29), L.arrange_btn.left - LS(10),
+                        L.pos_action_row.bottom - LS(6)},
+                L"免按键直操拖移位置，或下方滑杆精细微调", theme::TypeSize::Mini, false,
+                theme::kSOutline, 0, 1);
             DrawBtn(m, L.arrange_btn, arranging ? L"完成定位" : L"在屏幕上直接拖动位置",
                     arranging ? IcCheck : IcMove, arranging ? StylePrimary() : StyleSoft(),
                     kWArrangeStart, theme::TypeSize::Cap, arranging, 8, 14, 10);
@@ -570,19 +648,29 @@ void PaintDisplay(HDC m, App* app, const RECT& content, HWND h) {
     if (L.reset_opts_visible) {
         Sep(L.row_reset_rem);
         {
-            wchar_t trig_lbl[64];
-            if (d.notify.reset_trigger == 1) {
+            const int cur_trig = std::min(std::max(d.notify.reset_trigger, 0), 3);
+            wchar_t trig_lbl[72];
+            if (cur_trig == 3) {
+                wcscpy_s(trig_lbl, L"重置触发条件 · 周重置必报，5h 仅耗尽恢复");
+            } else if (cur_trig == 1) {
                 swprintf_s(trig_lbl, L"重置触发条件 · 低额按当前阈值（≤%d%%）判定",
                            d.notify.kimi_threshold_pct);
+            } else if (cur_trig == 2) {
+                wcscpy_s(trig_lbl, L"重置触发条件 · 仅从 0% 耗尽恢复时提醒");
             } else {
-                wcscpy_s(trig_lbl, L"重置触发条件");
+                wcscpy_s(trig_lbl, L"重置触发条件 · 全部已消耗窗口重置均提醒");
             }
             Txt(m, RECT{L.row_reset_trig.left + LS(18), L.row_reset_trig.top,
                         L.reset_trig_seg.left - LS(10), L.row_reset_trig.bottom},
                 trig_lbl, theme::TypeSize::Body, false, theme::kSOnSurf, 0, 1);
-            static const wchar_t* const tnames[3] = {L"全部重置", L"低额/耗尽", L"仅耗尽"};
-            Seg(L.reset_trig_seg, 3, std::min(std::max(d.notify.reset_trigger, 0), 2),
-                kWResetTrig0, tnames);
+            // 显示序与推荐度一致：周/耗尽(3) · 仅耗尽(2) · 低额/耗尽(1) · 全部(0)
+            static const int kOrder[4] = {3, 2, 1, 0};
+            static const wchar_t* const tnames[4] = {L"周/耗尽", L"仅耗尽", L"低额/耗尽", L"全部"};
+            int active_seg = 0;
+            for (int i = 0; i < 4; ++i) {
+                if (kOrder[i] == cur_trig) { active_seg = i; break; }
+            }
+            Seg(L.reset_trig_seg, 4, active_seg, kWResetTrig0, tnames);
         }
         Sep(L.row_reset_trig);
         {
@@ -598,7 +686,7 @@ void PaintDisplay(HDC m, App* app, const RECT& content, HWND h) {
     } else {
         Sep(L.row_reset_rem);
     }
-    RowLabel(L.row_aihot_reset, L"AIHOT 重置预告提醒 · 每 10 分钟检查，确认后收起");
+    RowLabel(L.row_aihot_reset, L"AIHOT 重置预告提醒 · 仅提醒已启用平台，并附带当前余量");
     DrawToggle(m, L.aihot_reset_toggle, d.notify.aihot_reset_reminder, theme::kSSecondary,
                kWAihotResetRem);
     Sep(L.row_aihot_reset);
@@ -627,6 +715,87 @@ void PaintDisplay(HDC m, App* app, const RECT& content, HWND h) {
                         theme::kSOnSurf, 16);
             DrawIconBtn(m, L.thr_d_inc, IcPlus, theme::kSOnSurf, kWThrCnyInc, theme::kSSurfHigh,
                         theme::kSOnSurf, 16);
+        }
+    }
+
+    // ---- 手机推送（经 Hermes 发到手机 IM）：本地提醒照常，这条是旁路转发 ----
+    Sep(L.thr_visible ? L.thr_d : L.row_notify);
+    {
+        const std::wstring title = std::wstring(L"手机推送 · 经 Hermes 发到 ") +
+                                   notify::AgentTargetLabel(d.notify.agent_target);
+        Txt(m, RECT{L.row_agent.left + LS(18), L.row_agent.top, L.agent_test_btn.left - LS(10),
+                    L.row_agent.bottom},
+            title.c_str(), theme::TypeSize::Body, false, theme::kSOnSurf, 0, 1);
+        DrawBtn(m, L.agent_test_btn, L"发送测试", IcNone, StyleGhost(), kWAgentTest,
+                theme::TypeSize::Cap);
+        DrawToggle(m, L.agent_toggle, d.notify.agent_enabled, theme::kSSecondary, kWAgentPush);
+    }
+    if (L.agent_opts_visible) {
+        Sep(L.row_agent);
+        Txt(m, RECT{L.row_agent_target.left + LS(18), L.row_agent_target.top,
+                    L.agent_target_dec.left - LS(12), L.row_agent_target.bottom},
+            L"推送目标 · 该平台在 Hermes 里配置的默认会话", theme::TypeSize::Body, false,
+            theme::kSOnSurf, 0, 1);
+        {
+            // 目标名含中文（「微信」）：用界面字体，等宽字体没有 CJK 字形
+            const std::wstring lab = notify::AgentTargetLabel(d.notify.agent_target);
+            Txt(m, L.agent_target_val, lab.c_str(), theme::TypeSize::Body, true,
+                theme::kSTertiary, 1, 1);
+            DrawIconBtn(m, L.agent_target_dec, IcMinus, theme::kSOnSurf, kWAgentTargetDec,
+                        theme::kSSurfHigh, theme::kSOnSurf, 16);
+            DrawIconBtn(m, L.agent_target_inc, IcPlus, theme::kSOnSurf, kWAgentTargetInc,
+                        theme::kSSurfHigh, theme::kSOnSurf, 16);
+        }
+        Sep(L.row_agent_target);
+        {
+            Txt(m, RECT{L.row_agent_prio.left + LS(18), L.row_agent_prio.top,
+                        L.agent_prio_seg.left - LS(10), L.row_agent_prio.bottom},
+                L"推送级别 · 仅高优只推耗尽恢复、周重置与 AIHOT 预告", theme::TypeSize::Body,
+                false, theme::kSOnSurf, 0, 1);
+            static const wchar_t* const pnames[2] = {L"仅高优", L"全部提醒"};
+            Seg(L.agent_prio_seg, 2, d.notify.agent_priority_only ? 0 : 1, kWAgentPrioHigh,
+                pnames);
+        }
+        Sep(L.row_agent_prio);
+        {
+            Txt(m, RECT{L.row_daily_report.left + LS(18), L.row_daily_report.top,
+                        L.daily_report_send_btn.left - LS(10), L.row_daily_report.bottom},
+                L"余额每日日报 · 汇报昨日 DeepSeek / OpenRouter 消耗", theme::TypeSize::Body,
+                false, theme::kSOnSurf, 0, 1);
+            DrawBtn(m, L.daily_report_send_btn, L"立即发送", IcNone, StyleGhost(),
+                    kWDailyReportSend, theme::TypeSize::Cap);
+            DrawToggle(m, L.daily_report_toggle, d.notify.daily_report_enabled, theme::kSSecondary,
+                       kWDailyReport);
+        }
+        if (L.daily_report_opts_visible) {
+            Sep(L.row_daily_report);
+            Txt(m, RECT{L.row_daily_hour.left + LS(18), L.row_daily_hour.top,
+                        L.daily_hour_dec.left - LS(12), L.row_daily_hour.bottom},
+                L"每日发送时间 · 若当时未开机，开机后自动补发", theme::TypeSize::Body, false,
+                theme::kSOnSurf, 0, 1);
+            {
+                const int hr = std::min(std::max(d.notify.daily_report_hour, 0), 23);
+                wchar_t hv[16];
+                swprintf_s(hv, L"%02d:00", hr);
+                Txt(m, L.daily_hour_val, hv, theme::TypeSize::Body, true, theme::kSTertiary, 1, 1,
+                    theme::kFontMono);
+                DrawIconBtn(m, L.daily_hour_dec, IcMinus, theme::kSOnSurf, kWDailyHourDec,
+                            theme::kSSurfHigh, theme::kSOnSurf, 16);
+                DrawIconBtn(m, L.daily_hour_inc, IcPlus, theme::kSOnSurf, kWDailyHourInc,
+                            theme::kSSurfHigh, theme::kSOnSurf, 16);
+            }
+        }
+        if (app) {
+            bool sending = false, failed = false;
+            const std::wstring st = app->AgentStatusText(&sending, &failed);
+            if (!st.empty()) {
+                Txt(m, RECT{L.agent_hint.left + LS(18), L.agent_hint.top,
+                            L.agent_hint.right - LS(16), L.agent_hint.bottom},
+                    st.c_str(), theme::TypeSize::Mini, false,
+                    failed ? theme::kSError
+                           : (sending ? theme::kSPrimary : theme::kSOutline),
+                    0, 1);
+            }
         }
     }
 

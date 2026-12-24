@@ -84,15 +84,30 @@ def deepseek() -> Image.Image:
 
 
 def antigravity() -> Image.Image:
-    # Antigravity.exe 内嵌的 256px 应用图标（白色圆角方块 + 彩虹渐变拱形 A,已带透明边距）:
-    # 裁到不透明包围盒后铺满画布,与其它芯片同规格;保留其原生圆角,不再套圆角蒙版
+    # Antigravity.exe (2.39+) 内嵌的 256px 应用图标（透明底彩虹渐变拱形 A，已去白底方芯片）：
+    # 按不透明包围盒裁切后补方画布等比缩放至 ~98% 填充（与 codex 同规格，避免 251×231 横向压扁）
     im = Image.open(RAW / "antigravity-256.png").convert("RGBA")
     bbox = im.split()[3].point(lambda v: 255 if v > 8 else 0).getbbox()
-    return im.crop(bbox).resize((SIZE, SIZE), Image.LANCZOS)
+    glyph = im.crop(bbox)
+    side = max(glyph.size)
+    sq = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+    sq.paste(glyph, ((side - glyph.width) // 2, (side - glyph.height) // 2), glyph)
+    out_img = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+    inner = int(SIZE * 0.98)
+    ic = sq.resize((inner, inner), Image.LANCZOS)
+    off = (SIZE - inner) // 2
+    out_img.paste(ic, (off, off), ic)
+    return out_img
+
+
+def openrouter() -> Image.Image:
+    # openrouter.ai apple-touch-icon（180px，深黑底荧光青绿 OR 字标）：放大铺满圆角芯片
+    im = Image.open(RAW / "openrouter-touch.png").convert("RGBA")
+    return round_existing(im)
 
 
 ICONS = [("kimi", kimi), ("codex", codex), ("glm", glm), ("deepseek", deepseek),
-         ("antigravity", antigravity)]
+         ("antigravity", antigravity), ("openrouter", openrouter)]
 
 
 def main() -> None:

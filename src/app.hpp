@@ -39,6 +39,8 @@ inline constexpr int  kHotkeyPeek       = 1;          // 全局热键 Alt+Q
 inline constexpr UINT kTimerSched    = 1;          // 调度器合并定时器
 inline constexpr UINT kTimerFsCheck  = 2;          // F11 无前台切换的一次性复查
 inline constexpr UINT kTimerSlotPoll = 3;          // 任务栏内嵌槽 1s 轮询（仅 Embed 期）
+inline constexpr UINT kTimerAgentPoll = 4;         // Agent 推送子进程轮询（仅发送在途时运行）
+inline constexpr UINT kTimerDailyReport = 5;       // 余额每日日报定时检查（60s）
 inline constexpr UINT kExitDrainTimer = 100;       // 退出时等待在途请求收尾（一次性短轮询）
 
 // 运行态账户：配置 + 密钥 + 快照（key 为空 = 未配置；codex/antigravity 恒为空，令牌即时读本机凭证源）
@@ -89,6 +91,12 @@ public:
     void CmdExit();
     // 设置页「测试提醒」按钮：按当前 reset_popup_mode 立即触发一条耗尽恢复测试提醒，返回回显文案
     std::wstring CmdTestResetNotify();
+    // 设置页「发送测试」：按当前推送目标发一条测试消息（异步，约 10 秒，结果走回显）
+    std::wstring CmdTestAgentPush();
+    // 设置页「立即发送」：立即发送昨日余额消耗日报（异步，经 Hermes 发往当前推送目标）
+    std::wstring CmdSendDailyReportNow();
+    // 推送状态行文案（显示页「刷新与提醒」）。sending/failed 可空，回传状态供着色
+    std::wstring AgentStatusText(bool* sending = nullptr, bool* failed = nullptr) const;
     bool HotkeyRegistered() const { return hotkey_registered_; }
     void SyncGlobalHotkey();     // 按 cfg_.query.hotkey_enabled 注册/注销 Alt+Q
 
@@ -191,6 +199,13 @@ private:
                  notify::ToastStyle style = notify::ToastStyle::Silent);
     void UpdateAihotPopup();
     void ConfirmAihotNotice();
+    // Agent 推送：提醒触发点的旁路转发（本地 Toast/弹窗照常）；结果经 OnAgentPushDone_ 回 UI
+    enum class AgentPushKind { Alert, Test, DailyAuto, DailyManual };
+    void AgentNotify_(const wchar_t* title, const std::wstring& body, bool high_priority);
+    void OnAgentPushDone_(const notify::AgentSendOutcome& r, AgentPushKind kind);
+    void CheckDailyReport_();
+    void OnDailyReportDone_(const notify::AgentSendOutcome& r, const std::string& today_date,
+                            bool manual);
     notify::AccountNotifyTrack* FindTrack_(const std::string& id); // 惰性建（账户删除/换 Key 清理）
     bool SaveSecretsNow();       // 按账户列表写 secrets.dat
     void SyncCfgAccounts_();     // accounts_ → cfg_.accounts（提交/落盘前同步）
@@ -222,6 +237,8 @@ private:
     bool arrange_mode_ = false;
     int64_t probe_req_id_ = 0;
     AccountType probe_type_ = AccountType::Kimi;
+    std::string probe_key_;
+    bool probe_used_fallback_ = false;
     ProbeFn probe_cb_;
     HWINEVENTHOOK fs_hook_ = nullptr;
     bool shutting_down_ = false;
@@ -230,6 +247,23 @@ private:
     std::vector<notify::AccountNotifyTrack> notify_;  // 阈值滞回 + 逐窗口重置检测（逐账户）
     AihotNotifiedEvents aihot_notified_;
     AihotNoticeQueue aihot_pending_;
+    // Agent 推送：串行推送器 + 设置页状态行所需的最近一次结果
+    std::unique_ptr<notify::AgentPusher> agent_;
+    struct AgentStatus {
+        bool has_result = false;
+        bool ok = false;
+        std::wstring detail;
+        int64_t at_unix = 0;
+    } agent_status_;
+    std::wstring agent_fail_echoed_;       // 已用气泡提示过的失败原因（同一原因 1 小时内不重复打扰）
+    int64_t agent_fail_echo_mono_ = 0;
+    // 余额每日日报：去重日期落盘在 cache.json；失败退避与在途标志仅进程内持有
+    int64_t app_start_mono_ = 0;
+    std::string daily_report_last_date_;
+    bool daily_report_in_flight_ = false;
+    std::string daily_report_fail_date_;
+    int daily_report_fail_count_ = 0;
+    int64_t daily_report_next_retry_mono_ = 0;
     int64_t last_cache_save_mono_ = 0;
     int64_t exit_deadline_mono_ = 0;
     UINT taskbar_created_msg_ = 0;

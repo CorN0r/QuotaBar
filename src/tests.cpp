@@ -2,6 +2,7 @@
 // 运行方式：QuotaBar.exe --selftest；不访问网络、不写 %LOCALAPPDATA%\QuotaBar、
 // 不保存真实账户数据。所有夹具均为构造数据。
 #include "providers.hpp"
+#include "provider_icons.hpp"
 #include "aihot.hpp"
 #include "scheduler.hpp"
 #include "notify.hpp"
@@ -18,9 +19,11 @@
 #include "overlay.hpp" // ResolveBarDrop（拖放落位纯函数）
 #include "util.hpp"
 #include "json.hpp"
+#include <shellapi.h> // CommandLineToArgvW（命令行转义往返的裁决者）
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 
 // main.cpp 提供
 void SelftestPrint(const char* utf8_line);
@@ -648,21 +651,77 @@ void TestUiLayout(T& t) {
                 ui::SliderValueFrom(slider, 60, 3600, 196, 192) == 3600,
             "slider: 高 DPI 内缩换算正确");
 
-    // 拖拽落位：单列三卡（0/60/120 起，各高 50）
-    std::vector<RECT> col3 = {rc(0, 0, 100, 50), rc(0, 60, 100, 110),
-                              rc(0, 120, 100, 170)};
-    t.check(ui::ComputeDragTarget({50, 55}, 0, col3) == 0, "drag: 拖到卡1 上方=插其前");
-    t.check(ui::ComputeDragTarget({30, 70}, 0, col3) == 0, "drag: 卡1 行内左半=插其前");
-    t.check(ui::ComputeDragTarget({50, 70}, 0, col3) == 1, "drag: 行内 x 落中线判后（>=）");
-    t.check(ui::ComputeDragTarget({70, 95}, 0, col3) == 1, "drag: 卡1 行内右半=插其后");
-    t.check(ui::ComputeDragTarget({50, 200}, 0, col3) == 2, "drag: 拖到空白区=移到末位");
-    t.check(ui::ComputeDragTarget({50, 70}, -1, col3) == -1 &&
-                ui::ComputeDragTarget({50, 70}, 3, col3) == -1,
-            "drag: 非法源序返回 -1");
-    // 同行水平中线：两卡并排（0..100 与 110..210）
-    std::vector<RECT> row2 = {rc(0, 0, 100, 50), rc(110, 0, 210, 50)};
-    t.check(ui::ComputeDragTarget({150, 25}, 0, row2) == 0, "drag: 同行左半=插其前");
-    t.check(ui::ComputeDragTarget({170, 25}, 0, row2) == 1, "drag: 同行右半=插其后");
+    // 动态卡片拖拽排序（F3 升级）：预览排列 / 网格槽位判定 / 间隙滞回 / 临界阻尼弹簧 / 橡皮筋
+    {
+        auto ord_fwd = ui::BuildDragOrder(4, 0, 2);
+        auto ord_bwd = ui::BuildDragOrder(4, 3, 1);
+        auto ord_same = ui::BuildDragOrder(3, 1, 1);
+        auto ord_clamp = ui::BuildDragOrder(3, 0, 99);
+        t.check(ord_fwd == (std::vector<int>{1, 2, 0, 3}),
+                "drag: BuildDragOrder 后移（0→2）与 MoveVisibleInVector 同构");
+        t.check(ord_bwd == (std::vector<int>{0, 3, 1, 2}),
+                "drag: BuildDragOrder 前移（3→1）正确");
+        t.check(ord_same == (std::vector<int>{0, 1, 2}) &&
+                    ord_clamp == (std::vector<int>{1, 2, 0}),
+                "drag: BuildDragOrder 原位不变、越界钳至末位");
+    }
+    // 2x2 网格（两列 0..200 / 216..416，两行 0..120 / 136..256，间隙 16px）
+    std::vector<RECT> grid4 = {rc(0, 0, 200, 120), rc(216, 0, 416, 120),
+                               rc(0, 136, 200, 256), rc(216, 136, 416, 256)};
+    t.check(ui::ComputeGridDragSlot({100, 60}, 3, grid4) == 0 &&
+                ui::ComputeGridDragSlot({300, 60}, 0, grid4) == 1 &&
+                ui::ComputeGridDragSlot({80, 200}, 0, grid4) == 2 &&
+                ui::ComputeGridDragSlot({320, 200}, 0, grid4) == 3,
+            "drag: 2x2 网格落入任意卡片即精确命中对应槽位（含左下卡左半）");
+    t.check(ui::ComputeGridDragSlot({208, 60}, 0, grid4) == 0 &&
+                ui::ComputeGridDragSlot({208, 60}, 1, grid4) == 1,
+            "drag: 同行水平间隙保持当前目标（滞回防抖）");
+    t.check(ui::ComputeGridDragSlot({100, 128}, 0, grid4) == 0 &&
+                ui::ComputeGridDragSlot({100, 128}, 2, grid4) == 2,
+            "drag: 行间垂直间隙保持紧邻当前目标（滞回防抖）");
+    t.check(ui::ComputeGridDragSlot({320, -20}, 0, grid4) == 1 &&
+                ui::ComputeGridDragSlot({80, 300}, 0, grid4) == 2 &&
+                ui::ComputeGridDragSlot({320, 300}, 0, grid4) == 3,
+            "drag: 越出网格上下界按就近列归入首/末行");
+    // 2 列 3 卡（奇数右下角为空）：拖到右下空位应归入末槽 2
+    std::vector<RECT> grid3 = {rc(0, 0, 200, 120), rc(216, 0, 416, 120),
+                               rc(0, 136, 200, 256)};
+    t.check(ui::ComputeGridDragSlot({320, 200}, 0, grid3) == 2 &&
+                ui::ComputeGridDragSlot({320, 300}, 0, grid3) == 2,
+            "drag: 2 列奇数卡拖到右下空位归入末槽");
+    // 单列三卡（检查器展开/窄窗）：不再受卡内左右半干扰
+    std::vector<RECT> col3 = {rc(0, 0, 300, 100), rc(0, 116, 300, 216),
+                              rc(0, 232, 300, 332)};
+    t.check(ui::ComputeGridDragSlot({30, 150}, 0, col3) == 1 &&
+                ui::ComputeGridDragSlot({270, 150}, 0, col3) == 1 &&
+                ui::ComputeGridDragSlot({150, 400}, 0, col3) == 2 &&
+                ui::ComputeGridDragSlot({150, 108}, 1, col3) == 1,
+            "drag: 单列模式左右半一致且间隙滞回");
+    t.check(ui::ComputeGridDragSlot({50, 50}, 0, {}) == -1 &&
+                ui::ComputeGridDragSlot({50, 50}, 0, {rc(0, 0, 100, 50)}) == 0,
+            "drag: 空列表返回 -1、单卡恒返回 0");
+    // 临界阻尼弹簧与边界橡皮筋
+    {
+        float p = 0.0f, v = 0.0f;
+        bool mono = true;
+        float prev = p;
+        for (int s = 0; s < 40; ++s) {
+            ui::StepSpring(p, v, 100.0f, 0.22f, 0.016f);
+            if (p < prev - 1e-4f || p > 100.01f) mono = false;
+            prev = p;
+        }
+        t.check(mono && p > 99.5f && p <= 100.01f, "spring: 临界阻尼单调收敛至目标无过冲");
+        float p2 = 0.0f, v2 = 500.0f;
+        ui::StepSpring(p2, v2, 0.0f, 0.20f, 2.0f);
+        t.check(std::fabs(p2) < 1e-3f && std::fabs(v2) < 1e-2f,
+                "spring: 超大 dt 无条件稳定不发散");
+        float rb1 = ui::RubberBand(40.0f, 100.0f, 0.35f);
+        float rb2 = ui::RubberBand(400.0f, 100.0f, 0.35f);
+        t.check(ui::RubberBand(0.0f, 100.0f) == 0.0f && rb1 > 0.0f && rb1 < 40.0f &&
+                    rb2 > rb1 && rb2 < 100.0f &&
+                    std::fabs(ui::RubberBand(-40.0f, 100.0f, 0.35f) + rb1) < 1e-4f,
+                "rubberband: 零点为零、奇对称、渐进受限增长");
+    }
 
     // 命中测试：无内容区限制 = 纯命中 + 先注册者优先
     RECT empty{};
@@ -743,19 +802,28 @@ void TestQuotaLayout(T& t) {
                 "qgrid: content_bottom 在末卡之下；内容装得下滚动为 0");
     }
 
-    // 暂停分组：enabled=false 收至底部已暂停区（不在主网格占位）
+    // 暂停分组：2 列奇数活跃卡时自然填入右下角空位；偶数活跃卡时收至底部全宽区
     {
         auto in = mk(4);
-        in.cards[1].active = false;
+        in.cards[1].active = false; // 3 活跃 + 1 暂停（2 列奇数）→ 填右下角空位
         int sc = 0;
         auto L = ui::ComputeQuotaLayout(in, content, 96, sc);
         t.check(L.paused_idx.size() == 1 && L.paused_idx[0] == 1 &&
                     L.vis_idx == (std::vector<int>{0, 2, 3}) && valid(L.paused_box) &&
                     L.paused_rows.size() == 1 && valid(L.paused_resume[0]) &&
                     valid(L.paused_del[0]),
-                "qpaused: 暂停账户归入底部折叠区（含恢复与删除按钮）");
-        t.check(L.paused_box.top >= L.cards.back().bottom,
-                "qpaused: 暂停区位于活动卡片墙之下，不挤占首屏");
+                "qpaused: 暂停账户归入收纳槽（含恢复与删除按钮）");
+        t.check(L.paused_box.left > L.cards.back().right && L.paused_box.top == L.cards.back().top &&
+                    L.paused_box.bottom == L.cards.back().bottom,
+                "qpaused: 2 列奇数活跃卡时暂停收纳槽自然填平右下角空位并与末卡齐平");
+
+        auto in_even = mk(3);
+        in_even.cards[2].active = false; // 2 活跃 + 1 暂停（2 列偶数）→ 居底全宽
+        int sc2 = 0;
+        auto Le = ui::ComputeQuotaLayout(in_even, content, 96, sc2);
+        t.check(Le.paused_box.top >= Le.cards.back().bottom &&
+                    Le.paused_box.left == content.left && Le.paused_box.right == content.right,
+                "qpaused: 偶数活跃卡时暂停区位于活动卡片墙之下且全宽铺展");
     }
 
     // 零账户：进入「环境雷达」冷启动布局
@@ -968,6 +1036,251 @@ void TestDispLayout(T& t) {
         auto L192 = ui::ComputeDispLayout(in3, content, 192, sc3);
         t.check(L192.hud_row.bottom - L192.hud_row.top == 96,
                 "disp: DPI 192 行高 48→96");
+    }
+    // 手机推送（经 Hermes）：默认只留开关行；开启后在阈值行（预警关闭时是预警行）下方
+    // 依次展开目标步进、余额每日日报开关（开启后再展开每日发送时间步进）与状态行
+    {
+        DispPageIn in;
+        int sc = 0;
+        auto L0 = ui::ComputeDispLayout(in, content, 96, sc);
+        t.check(!L0.agent_opts_visible && !L0.daily_report_opts_visible &&
+                    valid(L0.row_agent) && valid(L0.agent_test_btn) &&
+                    valid(L0.agent_toggle) && !valid(L0.row_agent_target) &&
+                    !valid(L0.row_agent_prio) && !valid(L0.agent_prio_seg) &&
+                    !valid(L0.row_daily_report) && !valid(L0.row_daily_hour) &&
+                    !valid(L0.agent_hint) && L0.row_notify.bottom == L0.row_agent.top,
+                "disp: 手机推送默认收起目标/推送级别/日报/状态行，开关行紧随低额度预警行");
+        in.notify_enabled = true;
+        in.agent_enabled = true;
+        int sc2 = 0;
+        auto L1 = ui::ComputeDispLayout(in, content, 96, sc2);
+        t.check(L1.agent_opts_visible && !L1.daily_report_opts_visible &&
+                    valid(L1.row_agent_target) &&
+                    valid(L1.agent_target_dec) && valid(L1.agent_target_inc) &&
+                    valid(L1.agent_target_val) && valid(L1.row_agent_prio) &&
+                    valid(L1.agent_prio_seg) && valid(L1.row_daily_report) &&
+                    valid(L1.daily_report_send_btn) && valid(L1.daily_report_toggle) &&
+                    !valid(L1.row_daily_hour) && valid(L1.agent_hint) &&
+                    L1.thr_d.bottom == L1.row_agent.top &&
+                    L1.row_agent.bottom == L1.row_agent_target.top &&
+                    L1.row_agent_target.bottom == L1.row_agent_prio.top &&
+                    L1.row_agent_prio.bottom == L1.row_daily_report.top &&
+                    L1.row_daily_report.bottom == L1.agent_hint.top &&
+                    L1.content_bottom > L0.content_bottom,
+                "disp: 开启手机推送后目标步进/推送级别/日报行/状态行依次排列，未开日报时收起时间步进");
+        in.daily_report_enabled = true;
+        int sc_dr = 0;
+        auto Ldr = ui::ComputeDispLayout(in, content, 96, sc_dr);
+        t.check(Ldr.daily_report_opts_visible && valid(Ldr.row_daily_hour) &&
+                    valid(Ldr.daily_hour_dec) && valid(Ldr.daily_hour_val) &&
+                    valid(Ldr.daily_hour_inc) &&
+                    Ldr.row_daily_report.bottom == Ldr.row_daily_hour.top &&
+                    Ldr.row_daily_hour.bottom == Ldr.agent_hint.top &&
+                    Ldr.content_bottom > L1.content_bottom,
+                "disp: 开启余额每日日报后展开每日发送时间步进行，位于日报行与状态行之间");
+        t.check(L1.agent_target_val.right - L1.agent_target_val.left == 130 &&
+                    L1.agent_target_dec.right <= L1.agent_target_val.left &&
+                    L1.agent_target_val.right <= L1.agent_target_inc.left &&
+                    L1.agent_target_inc.right == L1.row_agent_target.right - 16,
+                "disp: 目标值区 130 DIP，步进键分列两侧不重叠");
+        const int max_scroll = std::max(0, Ldr.content_bottom + 12 - Ldr.viewport_bottom);
+        in.scroll = 40;
+        int sc3 = 0;
+        auto L2 = ui::ComputeDispLayout(in, content, 96, sc3);
+        t.check(sc3 == std::min(40, max_scroll) && sc3 > 0 &&
+                    L2.row_agent.top == Ldr.row_agent.top - sc3 &&
+                    L2.row_agent_target.top == Ldr.row_agent_target.top - sc3 &&
+                    L2.row_daily_report.top == Ldr.row_daily_report.top - sc3 &&
+                    L2.row_daily_hour.top == Ldr.row_daily_hour.top - sc3 &&
+                    L2.agent_hint.top == Ldr.agent_hint.top - sc3,
+                "disp: 手机推送与日报各行随滚动同步平移");
+    }
+}
+
+// ---------- Agent 推送（经 Hermes 发到手机 IM）的纯逻辑 ----------
+void TestAgentPush(T& t) {
+    using namespace notify;
+    // 目标校验：白名单字符集（它最终是命令行参数）
+    t.check(AgentTargetValid("weixin") && AgentTargetValid("feishu:oc_abc123") &&
+                AgentTargetValid("telegram:-1001234567890:17585") &&
+                AgentTargetValid("discord:#ops") && AgentTargetValid("signal:+15551234567") &&
+                AgentTargetValid(std::string(120, 'a')),
+            "agent: 目标放行 平台名 / platform:chat_id[:thread] / #频道 / E.164");
+    t.check(!AgentTargetValid("") && !AgentTargetValid("a b") &&
+                !AgentTargetValid("weixin;calc") && !AgentTargetValid("\"x\"") &&
+                !AgentTargetValid("a|b") && !AgentTargetValid("wx\n") &&
+                !AgentTargetValid(std::string(121, 'a')) &&
+                !AgentTargetValid("\xe5\xbe\xae\xe4\xbf\xa1"),
+            "agent: 目标拒绝 空串/空白/引号/分号/管道/换行/超长/非 ASCII");
+
+    // 候选表与步进循环
+    t.check(AgentTargetIndex("weixin") == 0 && AgentTargetIndex("feishu") == 1 &&
+                AgentTargetIndex("nope") == -1,
+            "agent: 候选表下标查找，自定义值 -1");
+    bool table_ok = true;
+    for (int i = 0; i < 12; ++i) {
+        table_ok = table_ok && AgentTargetValid(kAgentTargets[i].id) &&
+                   kAgentTargets[i].label && *kAgentTargets[i].label;
+        // 表内不得重复，否则步进会跳项
+        for (int j = 0; j < i; ++j) table_ok = table_ok && std::string(kAgentTargets[j].id) != kAgentTargets[i].id;
+    }
+    t.check(table_ok, "agent: 候选表 12 项 id 全部合法且不重复");
+    t.check(AgentTargetStep("weixin", 1) == "feishu" && AgentTargetStep("weixin", -1) == "matrix" &&
+                AgentTargetStep("matrix", 1) == "weixin" &&
+                AgentTargetStep("matrix", -1) == "whatsapp" &&
+                AgentTargetStep("custom:x", 1) == "weixin" &&
+                AgentTargetStep("custom:x", -1) == "matrix" &&
+                AgentTargetStep("", 1) == "weixin",
+            "agent: 步进循环到头回绕；自定义值 +1 回首项、-1 到末项");
+    t.check(AgentTargetLabel("weixin") == L"微信 (weixin)" && AgentTargetLabel("zzz") == L"zzz",
+            "agent: 目标显示名（表项用 label，自定义值原样）");
+
+    // 消息合成与合并
+    t.check(BuildAgentMessage(L"QuotaBar 额度提醒", L"GLM 剩余额度 18%") ==
+                "QuotaBar 额度提醒\n\nGLM 剩余额度 18%",
+            "agent: 消息=标题+空行+正文（UTF-8）");
+    t.check(BuildAgentMessage(L"标题", L"") == "标题" && BuildAgentMessage(L"", L"正文") == "正文" &&
+                BuildAgentMessage(L"T", L"  body \n") == "T\n\nbody",
+            "agent: 无正文只留标题 / 无标题只留正文 / 首尾空白裁剪");
+    t.check(JoinAgentMessages({}).empty() && JoinAgentMessages({"a"}) == "a" &&
+                JoinAgentMessages({"a", "", "b"}) == "a\n\nb",
+            "agent: 同批合并以空行分隔，空消息跳过");
+
+    // 命令行拼装：用系统自己的 CommandLineToArgvW 回解做裁决（转义可逆才是真正确）
+    {
+        t.check(QuoteArg(L"plain") == L"\"plain\"" && QuoteArg(L"") == L"\"\"" &&
+                    QuoteArg(L"a b") == L"\"a b\"" && QuoteArg(L"a\"b") == L"\"a\\\"b\"" &&
+                    QuoteArg(L"C:\\dir\\") == L"\"C:\\dir\\\\\"",
+                "agent: 参数转义遵循 CommandLineToArgvW 规则");
+        auto roundtrip = [&t](const char* name, const std::wstring& exe,
+                             const std::wstring& file) {
+            const std::wstring cmd =
+                QuoteArg(exe) + L" send --to weixin --json --file " + QuoteArg(file);
+            int n = 0;
+            LPWSTR* argv = CommandLineToArgvW(cmd.c_str(), &n);
+            const bool ok = argv && n == 7 && argv[0] == exe && wcscmp(argv[1], L"send") == 0 &&
+                            wcscmp(argv[2], L"--to") == 0 && wcscmp(argv[3], L"weixin") == 0 &&
+                            wcscmp(argv[4], L"--json") == 0 && wcscmp(argv[5], L"--file") == 0 &&
+                            argv[6] == file;
+            if (argv) LocalFree(argv);
+            t.check(ok, name);
+        };
+        // argv[0]（程序名）由 CommandLineToArgvW 按特殊规则解析：反斜杠是字面量、不做转义。
+        // 这里的约束正是真实约束——它是一个文件路径，不会以反斜杠结尾；真正的转义难点
+        //（结尾反斜杠 + 内嵌引号）出现在 --file 的文件参数上。
+        roundtrip("agent: 空格路径往返", L"C:\\Program Files\\hermes\\hermes.exe", L"C:\\T\\a b.txt");
+        roundtrip("agent: 结尾反斜杠与内嵌引号往返", L"C:\\Program Files\\hermes\\hermes.exe",
+                  L"C:\\T\\say \"hi\"\\");
+        roundtrip("agent: 中文路径往返", L"D:\\工具\\hermes.exe", L"C:\\临时\\消息.txt");
+        const std::wstring cmd =
+            BuildHermesCommandLine(L"C:\\h\\hermes.exe", "weixin", L"C:\\T\\m.txt");
+        t.check(cmd == L"\"C:\\h\\hermes.exe\" send --to weixin --json --file \"C:\\T\\m.txt\"",
+                "agent: 命令行=exe send --to <目标> --json --file <UTF-8 文件>");
+        t.check(BuildHermesCommandLine(L"x.exe", "bad target", L"f").empty(),
+                "agent: 目标非法不产出命令行");
+    }
+
+    // 结果解析
+    {
+        auto ok = ParseAgentResult(
+            0,
+            R"json({"success": true, "platform": "weixin", "note": "Sent to weixin home channel (chat_id: x)"})json",
+            "", false);
+        t.check(ok.ok && ok.detail == L"已发送", "agent: 退出码 0 + success → 成功");
+        auto skip = ParseAgentResult(
+            0, R"json({"success": true, "skipped": true, "reason": "cron_auto_delivery_duplicate_target"})json",
+            "", false);
+        t.check(skip.ok && skip.detail.find(L"已跳过") == 0, "agent: skipped 视为成功并注明");
+        auto fail = ParseAgentResult(
+            1,
+            R"json({"error": "Weixin send failed: iLink sendmessage session not ready: ret=-2 errcode=-2 errmsg=prepare failed — the user must send the bot a message first (or re-pair)"})json",
+            "", false);
+        t.check(!fail.ok && fail.detail.find(L"session not ready") != std::wstring::npos &&
+                    fail.hint.find(L"微信会话已过期") != std::wstring::npos &&
+                    fail.detail.find(L"微信会话已过期") == std::wstring::npos,
+                "agent: 结果 JSON 的 error → 失败；处置办法放 hint、报错原文留 detail（不拼接）");
+        auto rl = ParseAgentResult(
+            1,
+            R"json({"error": "Weixin send failed: iLink sendmessage error: ret=0 errcode=-2 errmsg=rate limited"})json",
+            "", false);
+        t.check(!rl.ok && rl.hint.find(L"限频") != std::wstring::npos, "agent: 限频附提示");
+        auto token = ParseAgentResult(
+            1,
+            R"json({"error": "Weixin token missing. Configure WEIXIN_TOKEN or platforms.weixin.token."})json",
+            "", false);
+        t.check(!token.ok && token.hint.find(L"hermes gateway setup") != std::wstring::npos,
+                "agent: 未登录该平台附提示");
+        auto esc = ParseAgentResult(1, R"json({"error": "bad \u4e2d\u6587 target"})json", "", false);
+        t.check(!esc.ok && esc.detail.find(L"中文") != std::wstring::npos,
+                "agent: error 里的 \\u 转义还原");
+        auto noise = ParseAgentResult(0, "INFO plugin loaded\n{\"success\": true}\n", "", false);
+        t.check(noise.ok, "agent: stdout 混入日志行时仍能定位结果 JSON");
+        auto usage = ParseAgentResult(2, "",
+                                      "hermes send: --to PLATFORM[:channel[:thread]] is required",
+                                      false);
+        t.check(!usage.ok && usage.detail.find(L"拒绝了参数") != std::wstring::npos &&
+                    usage.detail.find(L"required") != std::wstring::npos,
+                "agent: 用法错误（退出码 2）带出 stderr 原因");
+        auto crash = ParseAgentResult(0xC0000135u, "", "", false);
+        t.check(!crash.ok && !crash.timed_out &&
+                    crash.detail.find(L"0xC0000135") != std::wstring::npos,
+                "agent: NTSTATUS 异常退出码按十六进制呈现");
+        auto to = ParseAgentResult(STILL_ACTIVE, "", "", true);
+        t.check(!to.ok && to.timed_out && to.detail.find(L"150") != std::wstring::npos,
+                "agent: 超时 → timed_out");
+        auto contra = ParseAgentResult(0, R"json({"error": "x"})json", "", false);
+        t.check(!contra.ok, "agent: 退出码 0 但结果 JSON 报错 → 仍按失败");
+        auto multi = ParseAgentResult(1, "", "line one\nTraceback:\nRuntimeError: boom", false);
+        t.check(!multi.ok && multi.detail.find(L"RuntimeError: boom") != std::wstring::npos &&
+                    multi.detail.find(L"\n") == std::wstring::npos,
+                "agent: 无结构化错误时带出 stderr 末尾并压成单行");
+    }
+
+    // 日志摘要
+    {
+        AgentSendOutcome r;
+        r.ok = true;
+        r.elapsed_ms = 11275;
+        t.check(AgentOutcomeLogLine(r) == "ok 11275ms", "agent: 日志摘要（成功=耗时）");
+        r.ok = false;
+        r.timed_out = true;
+        t.check(AgentOutcomeLogLine(r).find("fail timeout") == 0, "agent: 日志摘要（超时）");
+        r.timed_out = false;
+        r.detail = L"a\nb";
+        r.hint = L"办法";
+        const std::string line = AgentOutcomeLogLine(r);
+        t.check(line.find("a b") != std::string::npos && line.find("（办法）") != std::string::npos,
+                "agent: 日志摘要含报错原文（换行折空格）与处置办法");
+    }
+
+    // 首轮不推送：跟踪项默认「未观测」，App::OnNotifyThreshold 据此跳过启动后第一轮快照的手机推送
+    //（below_fired 只在内存里，重启后会把「本来就低于阈值」重新判成刚跌破）
+    {
+        AccountNotifyTrack tr;
+        t.check(!tr.observed, "agent: 新建跟踪项 observed=false（启动后首轮快照不推手机）");
+    }
+
+    // 配置往返
+    {
+        AppConfig c;
+        c.notify.agent_enabled = true;
+        c.notify.agent_target = "feishu:oc_123";
+        c.notify.hermes_exe = "D:\\tools\\hermes.exe";
+        AppConfig back;
+        t.check(ConfigIo::Load(ConfigIo::Dump(c), back) && back.notify.agent_enabled &&
+                    back.notify.agent_target == "feishu:oc_123" &&
+                    back.notify.hermes_exe == "D:\\tools\\hermes.exe",
+                "config: agent_enabled / agent_target / hermes_exe 往返保留");
+        AppConfig def;
+        t.check(ConfigIo::Load(R"json({"notify":{"enabled":true}})json", def) &&
+                    !def.notify.agent_enabled && def.notify.agent_target == "weixin" &&
+                    def.notify.hermes_exe.empty(),
+                "config: 缺省 → 推送关闭、目标 weixin、路径自动探测");
+        AppConfig bad;
+        t.check(ConfigIo::Load(R"json({"notify":{"agent_enabled":true,"agent_target":"weixin;calc"}})json",
+                               bad) &&
+                    bad.notify.agent_enabled && bad.notify.agent_target == "weixin",
+                "config: 非法目标读入时回落默认 weixin（开关保留）");
     }
 }
 
@@ -1362,9 +1675,9 @@ void TestAntigravity(T& t) {
             "ag: 无 Key 类仅一张卡片,其余可多卡");
     t.check(ProviderAlertCapable(AccountType::Antigravity) && ProviderAlertCapable(AccountType::Glm) &&
                 ProviderAlertCapable(AccountType::Kimi) &&
-                !ProviderAlertCapable(AccountType::Codex) &&
+                ProviderAlertCapable(AccountType::Codex) &&
                 !ProviderAlertCapable(AccountType::Deepseek),
-            "ag: 预警资格 = 比例窗口类（codex/deepseek 维持不参与）");
+            "ag: 预警资格 = 比例窗口类（含 Codex，金额类 DeepSeek/OpenRouter 单独走余额口径）");
     t.check(std::string(ProviderOpsByBadge(L'A').id) == "antigravity" &&
                 std::string(ProviderOpsById("antigravity")->default_alias) == "Antigravity" &&
                 ProviderOpsById("antigravity")->local_hub && !ProviderOpsOf(AccountType::Codex).local_hub,
@@ -1462,7 +1775,7 @@ void TestAntigravity(T& t) {
     t.check(ConfigIo::Load(
                 R"({"config_version":2,"display":{},"query":{},"notify":{},"account_seq":5,"accounts":[)"
                 R"({"id":"acc5","type":4,"alias":"AG","enabled":true,"card_visible":false,"cred_rev":0,"alert_pct":10},)"
-                R"({"id":"acc6","type":5}]})",
+                R"({"id":"acc6","type":99}]})",
                 c) &&
                 c.accounts.size() == 1 && c.accounts[0].type == AccountType::Antigravity &&
                 c.accounts[0].cred_rev == 1 && c.accounts[0].alert_pct == 10 &&
@@ -1563,6 +1876,66 @@ void TestAntigravity(T& t) {
                 cards_u[0].status_text == L"未运行" && cards_u[0].rows.empty() &&
                 cards_u[0].note.find(L"启动 Antigravity") != npos,
             "ag: 未运行卡给出可行动引导");
+
+    // 离线缓存常驻：已有成功快照后关闭 Antigravity（或电脑重启读 cache.json）仍保留数值并标旧数据
+    {
+        ProviderSnapshot cached_off = snap;
+        cached_off.status = FetchStatus::Unconfigured;
+        cached_off.http_status = 0;
+        cached_off.error_text.clear();
+
+        const std::wstring fl = flat_of(BuildDisplayModel({{&ag, &cached_off}}, opt, now, mono, 300), 0);
+        t.check(fl.find(L"Antigravity ") == 0 && fl.find(L"5h余 48%") != npos &&
+                    fl.find(L"7d余 86%") != npos && fl.find(L"†") != npos,
+                "ag: 关闭 hub 后常驻行保留上次 5h/7d 数值并即刻标 †");
+
+        auto er = BuildEmbedItems({{&ag, &cached_off}}, opt, now, mono, 300);
+        std::wstring eev;
+        if (er.size() == 1)
+            for (const auto& sg : er[0].values) eev += sg.text;
+        t.check(er.size() == 1 && eev.find(L"5h 48%") != npos && eev.find(L"7d 86%") != npos &&
+                    eev.find(L"†") != npos,
+                "ag: 关闭 hub 后嵌入条保留上次 5h/7d 数值并标 †");
+
+        auto rr = BuildRingItems({{&ag, &cached_off}}, opt, now, mono, 300);
+        t.check(rr.size() == 1 && !rr[0].unconfigured && rr[0].arc_percent == 48 &&
+                    rr[0].center == L"48%" && rr[0].stale,
+                "ag: 关闭 hub 后圆环保留 48% 弧并标旧数据（不退回灰环）");
+
+        auto dc = BuildDetailCards({{&ag, &cached_off}}, now, 300);
+        t.check(dc.size() == 1 && !dc[0].unconfigured && dc[0].status_text == L"未运行" &&
+                    dc[0].status_tone == DetailTone::Muted && dc[0].rows.size() == 2 &&
+                    dc[0].rows[0].value_text == L"48%" &&
+                    dc[0].rows[0].reset_text.find(L"旧数据") != npos &&
+                    dc[0].sub_pools.size() == 1 && dc[0].runway.verdict == RunwayVerdict::None &&
+                    dc[0].note.find(L"上次缓存") != npos,
+                "ag: 关闭 hub 后详情卡保留主池/次级池与倒计时，状态柔和标「未运行」且不误报异常");
+
+        // 重启场景：cache.json 往返（from_cache=true）+ 离线期间已过重置点也不本地伪造 100%
+        ProviderSnapshot to_cache = snap;
+        to_cache.account_id = ag.id;
+        CacheData cd;
+        cd.saved_at_utc = now;
+        cd.items.push_back(to_cache);
+        CacheData cd_back;
+        const bool cache_ok = CacheJson::Parse(CacheJson::Dump(cd), cd_back) &&
+                              cd_back.items.size() == 1 &&
+                              cd_back.items[0].provider_id == kProviderAntigravity &&
+                              cd_back.items[0].from_cache && cd_back.items[0].windows.size() == 4;
+        t.check(cache_ok, "ag: CacheJson 往返保留 Antigravity 快照且置 from_cache=true");
+        if (cache_ok) {
+            ProviderSnapshot rebooted = cd_back.items[0];
+            rebooted.status = FetchStatus::Unconfigured; // 模拟重启后未启动 agy 时的状态对齐
+            const int64_t after_5h_reset = now + 10 * 3600;
+            auto dc_exp = BuildDetailCards({{&ag, &rebooted}}, after_5h_reset, 300);
+            t.check(dc_exp.size() == 1 && !dc_exp[0].unconfigured && dc_exp[0].rows.size() == 2 &&
+                        dc_exp[0].rows[0].value_text == L"48%" &&
+                        dc_exp[0].rows[0].reset_text == L"已到期 · 旧数据" &&
+                        dc_exp[0].status_text == L"未运行" &&
+                        dc_exp[0].status_tone == DetailTone::Muted,
+                    "ag: 重启离线且已过 5h 重置点 → 显示「已到期 · 旧数据」，不本地伪造 100%");
+        }
+    }
 
     // 历史采样：四条序列（Gemini/Claude&GPT 各 5h+周）,趋势取主窗 ag_5h
     UsageHistory hist;
@@ -1689,16 +2062,17 @@ void TestSchedulerBasics(T& t) {
     struct HubHost : ISchedulerHost {
         AppConfig cfg;
         ProviderSnapshot snap;
+        bool online = true;
         AppConfig& Cfg() override { return cfg; }
         size_t AccountCount() override { return cfg.accounts.size(); }
         const AccountConfig& AccountAt(size_t i) override { return cfg.accounts[i]; }
         ProviderSnapshot* FindSnap(const std::string& id) override {
             return id == "acc9" ? &snap : nullptr;
         }
-        std::string GetKey(const AccountConfig&) override { return "csrf-token"; }
+        std::string GetKey(const AccountConfig&) override { return online ? "csrf-token" : ""; }
         std::string GetAccountId(const AccountConfig&) override { return {}; }
         std::string GetEndpointBase(const AccountConfig&) override {
-            return "http://127.0.0.1:48342";
+            return online ? "http://127.0.0.1:48342" : "";
         }
         void OnSnapshotsChanged(bool) override {}
         void OnNotifyThreshold(const AccountConfig&) override {}
@@ -1754,6 +2128,15 @@ void TestSchedulerBasics(T& t) {
                 hub.snap.contract_revision == kAntigravityContract &&
                 hub.snap.completeness == "full" && hs.NextDeadlineMs() > 70000,
             "sched: hub 成功 → 发布快照 + 契约版本,下次按正常刷新间隔");
+    // 成功后再关闭 hub：状态对齐 Unconfigured，但保留上次成功窗口与时间戳，且缩回 ~60s 重探
+    hub.online = false;
+    const int64_t prev_ok_utc = hub.snap.last_success_at_utc;
+    const ManualKick off_kick = hs.RequestManual("acc9");
+    t.check(off_kick == ManualKick::SourceOffline &&
+                hub.snap.status == FetchStatus::Unconfigured &&
+                hub.snap.windows.size() == 4 && hub.snap.last_success_at_utc == prev_ok_utc &&
+                reprobe_soon(),
+            "sched: hub 退出后保留上次窗口快照，状态转 Unconfigured 且缩回 ~60s 重探");
 
     // 跨账户隔离：旧凭证版本的响应被丢弃
     struct FakeHost : ISchedulerHost {
@@ -2043,6 +2426,47 @@ void TestSlotPalette(T& t) {
     t.check(ClampSlotFontPx(24, 20, 6, 10) == 0, "slotpal: 宿主装不下最小字号 → 0");
 }
 
+// ---------- 嵌入条文本格式：单行条不得自动换行 ----------
+// 2026-12-05 实测:值段按实测宽度绘制,布局框宽 =(px + w) - px 在 float32 下可能短一个 ulp,
+// 默认换行的格式据此把「5h 100%」断成两行,第二行落在窗口外(嵌入条只剩「5h」)。
+void TestSlotTextNoWrap(T& t) {
+    Microsoft::WRL::ComPtr<IDWriteFactory> dwf;
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                   (IUnknown**)dwf.GetAddressOf()))) {
+        t.check(false, "slotnowrap: DWrite 工厂创建失败");
+        return;
+    }
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt;
+    t.check(SUCCEEDED(CreateSlotTextFormat(dwf.Get(), theme::UiFontFamily(), 19.0f, &fmt)) && fmt,
+            "slotnowrap: 嵌入条文本格式可创建");
+    if (!fmt) return;
+    const DWRITE_WORD_WRAPPING wrap = fmt->GetWordWrapping();
+    t.check(wrap == DWRITE_WORD_WRAPPING_NO_WRAP, "slotnowrap: 格式已关闭自动换行");
+    // 绘制路径同款:实测宽 w(无换行测量盒)→ 布局框宽 =(px + w) - px,高度只容一行
+    const wchar_t text[] = L"5h 100%";
+    const UINT32 len = (UINT32)wcslen(text);
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> lay;
+    dwf->CreateTextLayout(text, len, fmt.Get(), 16384.0f, 16384.0f, &lay);
+    DWRITE_TEXT_METRICS m{};
+    if (lay) lay->GetMetrics(&m);
+    const float w = m.width;
+    int probed = 0, wrapped = 0;
+    for (float px = 0.0f; px < 700.0f; px += 0.037f) {
+        const float right = px + w;
+        const float box_w = right - px;
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> box;
+        dwf->CreateTextLayout(text, len, fmt.Get(), box_w, 32.0f, &box);
+        DWRITE_TEXT_METRICS bm{};
+        if (box) box->GetMetrics(&bm);
+        ++probed;
+        if (bm.lineCount != 1) ++wrapped;
+    }
+    char info[96];
+    sprintf_s(info, "slotnowrap: 扫描 %d 个横坐标，折行 %d 个", probed, wrapped);
+    t.info(info);
+    t.check(w > 0.0f && probed > 1000 && wrapped == 0, "slotnowrap: 任意横坐标下值段不折行");
+}
+
 // ---------- 圆环条目（Rings 模式） ----------
 void TestRingItems(T& t) {
     int64_t now = NowUnix(), mono = NowMono();
@@ -2185,6 +2609,235 @@ void TestTodaySpend(T& t) {
     BalanceHistory b3;
     b3.samples = {{mid + 60, "50.00"}};
     t.check(!TodaySpend(b3, mid + 3600, spend), "spend: 样本不足不显示");
+}
+
+void TestDailyBalanceReport(T& t) {
+    // 合成今日本地 0 点与昨日本地 0 点，任何时区/任何时刻跑自测均稳定成立
+    time_t tt = (time_t)NowUnix();
+    struct tm today_tm{};
+    localtime_s(&today_tm, &tt);
+    today_tm.tm_hour = 0;
+    today_tm.tm_min = 0;
+    today_tm.tm_sec = 0;
+    today_tm.tm_isdst = -1;
+    const int64_t today_mid = (int64_t)mktime(&today_tm);
+    struct tm yest_tm = today_tm;
+    yest_tm.tm_mday -= 1;
+    yest_tm.tm_isdst = -1;
+    const int64_t yest_mid = (int64_t)mktime(&yest_tm);
+    const int64_t now_9am = today_mid + 9 * 3600 + 300; // 今日 09:05
+
+    // 1) 正常昨日多段消耗 + 忽略今日样本
+    {
+        BalanceHistory b;
+        b.currency = "CNY";
+        b.samples = {
+            {yest_mid - 1800, "100.00"},
+            {yest_mid + 3600, "95.50"},
+            {yest_mid + 20 * 3600, "88.25"},
+            {today_mid + 3600, "80.00"}, // 今日消耗不得算入昨日
+        };
+        auto r = ComputeYesterdaySpend(b, now_9am);
+        t.check(r.has_data && !r.partial && !r.recharged &&
+                    FormatMoney(r.spend, "CNY") == "¥11.75",
+                "daily: 正常多段消耗 100.00→88.25 = ¥11.75（不含今日样本）");
+    }
+    // 2) 昨日无变动（消耗 0.00）仍有数据
+    {
+        BalanceHistory b;
+        b.currency = "CNY";
+        b.samples = {{yest_mid - 3600, "21.19"}, {yest_mid + 12 * 3600, "21.19"}};
+        auto r = ComputeYesterdaySpend(b, now_9am);
+        t.check(r.has_data && !r.partial && !r.recharged && r.spend.unit == 0,
+                "daily: 昨日余额未变动 → has_data=true, spend=0");
+    }
+    // 3) 亚美分精度：单笔 0.003 显示 <$0.01；多笔 0.004×3 累加得 $0.01（不逐段截断）
+    {
+        BalanceHistory b1;
+        b1.currency = "USD";
+        b1.samples = {{yest_mid - 600, "9.951"}, {yest_mid + 7200, "9.948"}};
+        auto r1 = ComputeYesterdaySpend(b1, now_9am);
+        t.check(r1.has_data && FormatMoney(r1.spend, "USD") == "<$0.01",
+                "daily: 亚美分单笔消耗 0.003 → <$0.01");
+
+        BalanceHistory b2;
+        b2.currency = "USD";
+        b2.samples = {
+            {yest_mid - 600, "10.000"},
+            {yest_mid + 3600, "9.996"},
+            {yest_mid + 7200, "9.992"},
+            {yest_mid + 10800, "9.988"},
+        };
+        auto r2 = ComputeYesterdaySpend(b2, now_9am);
+        t.check(r2.has_data && FormatMoney(r2.spend, "USD") == "$0.01",
+                "daily: 亚美分逐段全精度累加 0.004×3 = 0.012 → $0.01");
+    }
+    // 4) 期间充值：10.00 → 6.50 → 56.50 → 52.30 消耗 ¥7.70，充值 ¥50.00
+    {
+        BalanceHistory b;
+        b.currency = "CNY";
+        b.samples = {
+            {yest_mid - 600, "10.00"},
+            {yest_mid + 4 * 3600, "6.50"},
+            {yest_mid + 8 * 3600, "56.50"},
+            {yest_mid + 16 * 3600, "52.30"},
+        };
+        auto r = ComputeYesterdaySpend(b, now_9am);
+        t.check(r.has_data && !r.partial && r.recharged &&
+                    FormatMoney(r.spend, "CNY") == "¥7.70" &&
+                    FormatMoney(r.recharged_amount, "CNY") == "¥50.00",
+                "daily: 昨日期间充值不掩盖消耗（¥7.70 + 期间充值 ¥50.00）");
+    }
+    // 5) OpenRouter 无上限 Key（spend_counter=true）：单调增为消耗，回落视为周期重置
+    {
+        BalanceHistory b;
+        b.currency = "USD";
+        b.samples = {
+            {yest_mid - 300, "1.00"},
+            {yest_mid + 6 * 3600, "2.50"}, // +1.50
+            {yest_mid + 12 * 3600, "0.20"}, // 周期重置后再用 0.20
+        };
+        auto r = ComputeYesterdaySpend(b, now_9am, true);
+        t.check(r.has_data && FormatMoney(r.spend, "USD") == "$1.70",
+                "daily: spend_counter 模式累加增长并兼容周期重置（$1.70）");
+    }
+    // 6) 部分覆盖与陈旧前锚（>36h）：不同值降级 partial，相同值仍完整覆盖
+    {
+        BalanceHistory b_new;
+        b_new.currency = "CNY";
+        b_new.samples = {{yest_mid + 14 * 3600, "20.00"}, {yest_mid + 22 * 3600, "18.80"}};
+        auto rn = ComputeYesterdaySpend(b_new, now_9am);
+        t.check(rn.has_data && rn.partial && rn.coverage_start_utc == yest_mid + 14 * 3600 &&
+                    FormatMoney(rn.spend, "CNY") == "¥1.20",
+                "daily: 无昨日 0 点前样本时按昨日首尾采样并标注 partial");
+
+        BalanceHistory b_stale_diff;
+        b_stale_diff.currency = "USD";
+        b_stale_diff.samples = {
+            {yest_mid - 72 * 3600, "50.00"}, // 3 天前，关机跨日
+            {yest_mid + 10 * 3600, "40.00"},
+            {yest_mid + 20 * 3600, "38.50"},
+        };
+        auto rsd = ComputeYesterdaySpend(b_stale_diff, now_9am);
+        t.check(rsd.has_data && rsd.partial && FormatMoney(rsd.spend, "USD") == "$1.50",
+                "daily: 前锚超 36h 且余额不同时防串日，降级 partial 算 $1.50");
+
+        BalanceHistory b_stale_same;
+        b_stale_same.currency = "USD";
+        b_stale_same.samples = {
+            {yest_mid - 72 * 3600, "40.00"},
+            {yest_mid + 10 * 3600, "40.00"},
+        };
+        auto rss = ComputeYesterdaySpend(b_stale_same, now_9am);
+        t.check(rss.has_data && !rss.partial && rss.spend.unit == 0,
+                "daily: 前锚超 36h 但余额未变，仍完整覆盖且消耗为 0");
+
+        BalanceHistory b_none;
+        b_none.currency = "CNY";
+        b_none.samples = {{yest_mid - 3600, "20.00"}, {today_mid + 3600, "19.00"}};
+        auto r0 = ComputeYesterdaySpend(b_none, now_9am);
+        t.check(!r0.has_data, "daily: 昨日零采样 → has_data=false");
+    }
+    // 7) 调度判定 ShouldSendDailyReport
+    {
+        const std::string today_s = notify::LocalDateString(now_9am);
+        const std::string yest_s = notify::YesterdayLocalDateString(now_9am);
+        t.check(!today_s.empty() && !yest_s.empty() && today_s != yest_s,
+                "daily: 今日/昨日本地日期串非空且不相等");
+        t.check(!notify::ShouldSendDailyReport(today_mid + 8 * 3600 + 3540, 9, yest_s),
+                "daily: 08:59 早于 09:00 不触发");
+        t.check(notify::ShouldSendDailyReport(today_mid + 9 * 3600, 9, yest_s),
+                "daily: 09:00 且上次日期为昨日 → 触发");
+        t.check(notify::ShouldSendDailyReport(today_mid + 15 * 3600, 9, ""),
+                "daily: 15:00 晚开机且未发送过 → 自动补发");
+        t.check(!notify::ShouldSendDailyReport(today_mid + 15 * 3600, 9, today_s),
+                "daily: 今日已发 → 不重复触发");
+    }
+    // 8) 日报构建 BuildDailyBalanceReport（DeepSeek + OpenRouter + 过滤 Kimi/停用账户 + 同币种合计）
+    {
+        AccountConfig a_kimi{"kimi", AccountType::Kimi, "Kimi", true, true, true, 1};
+        AccountConfig a_ds1{"ds1", AccountType::Deepseek, "DeepSeek", true, true, true, 1};
+        AccountConfig a_ds2{"ds2", AccountType::Deepseek, "DeepSeek 备用", true, true, false, 1};
+        AccountConfig a_or{"or1", AccountType::OpenRouter, "OpenRouter", true, true, false, 1};
+        AccountConfig a_off{"ds_off", AccountType::Deepseek, "已停用", false, true, false, 1};
+
+        ProviderSnapshot s_kimi = MakeKimiTestSnapshot(now_9am);
+        ProviderSnapshot s_ds1 = MakeDeepSeekTestSnapshot(now_9am);
+        s_ds1.balances[0].total_raw = "17.74";
+        ProviderSnapshot s_ds2 = MakeDeepSeekTestSnapshot(now_9am);
+        s_ds2.balances[0].total_raw = "48.00";
+        ProviderSnapshot s_or = MakeOpenRouterTestSnapshot(now_9am);
+        s_or.balances[0].total_raw = "9.951";
+        ProviderSnapshot s_off = MakeDeepSeekTestSnapshot(now_9am);
+
+        UsageHistory hist;
+        AccountHistory h_ds1;
+        h_ds1.account_id = "ds1";
+        h_ds1.balance = {"CNY", {{yest_mid - 300, "21.19"}, {yest_mid + 20 * 3600, "17.74"}}};
+        AccountHistory h_ds2;
+        h_ds2.account_id = "ds2";
+        h_ds2.balance = {"CNY", {{yest_mid - 300, "50.00"}, {yest_mid + 20 * 3600, "48.00"}}};
+        AccountHistory h_or;
+        h_or.account_id = "or1";
+        h_or.balance = {"USD", {{yest_mid - 300, "9.951"}, {yest_mid + 20 * 3600, "9.951"}}};
+        hist.accounts = {h_ds1, h_ds2, h_or};
+
+        std::vector<AccountView> views = {
+            {&a_kimi, &s_kimi}, {&a_ds1, &s_ds1}, {&a_ds2, &s_ds2}, {&a_or, &s_or}, {&a_off, &s_off},
+        };
+        auto rep = notify::BuildDailyBalanceReport(views, hist, now_9am);
+        t.check(rep.has_accounts && rep.title.find(L"余额消耗日报") != std::wstring::npos &&
+                    rep.body.find(L"DeepSeek：昨日消耗 ¥3.45 · 当前余额 ¥17.74") != std::wstring::npos &&
+                    rep.body.find(L"DeepSeek 备用：昨日消耗 ¥2.00 · 当前余额 ¥48.00") != std::wstring::npos &&
+                    rep.body.find(L"OpenRouter：昨日无消耗 · 当前余额 $9.95") != std::wstring::npos &&
+                    rep.body.find(L"合计（CNY）：¥5.45") != std::wstring::npos &&
+                    rep.body.find(L"Kimi") == std::wstring::npos &&
+                    rep.body.find(L"已停用") == std::wstring::npos &&
+                    rep.body.find(L"合计（USD）") == std::wstring::npos,
+                "daily: 日报汇总 DeepSeek/OpenRouter（含仅面板账户）、过滤周期/停用账户、同币种≥2 才写合计");
+
+        // 无余额类账户时 has_accounts=false
+        std::vector<AccountView> only_kimi = {{&a_kimi, &s_kimi}};
+        auto rep_empty = notify::BuildDailyBalanceReport(only_kimi, hist, now_9am);
+        t.check(!rep_empty.has_accounts, "daily: 无余额类账户 → has_accounts=false");
+    }
+    // 9) 配置/缓存/单样本历史落盘 roundtrip
+    {
+        AppConfig c;
+        c.notify.agent_enabled = true;
+        c.notify.agent_target = "feishu";
+        c.notify.daily_report_enabled = true;
+        c.notify.daily_report_hour = 8;
+        AppConfig c2;
+        t.check(ConfigIo::Load(ConfigIo::Dump(c), c2) && c2.notify.daily_report_enabled &&
+                    c2.notify.daily_report_hour == 8,
+                "daily: config.json 往返保留 daily_report_enabled 与 daily_report_hour");
+        // 越界小时钳制
+        AppConfig c3;
+        t.check(ConfigIo::Load("{\"notify\":{\"daily_report_hour\":99}}", c3) &&
+                    c3.notify.daily_report_hour == 23,
+                "daily: config.json 越界发送小时钳制到 23");
+
+        CacheData cd;
+        cd.saved_at_utc = 12345;
+        cd.daily_report_last_date = "2026-12-13";
+        CacheData cd2;
+        t.check(CacheJson::Parse(CacheJson::Dump(cd), cd2) &&
+                    cd2.daily_report_last_date == "2026-12-13",
+                "daily: cache.json 往返保留 daily_report_last_date");
+
+        UsageHistory h1;
+        AccountHistory a1;
+        a1.account_id = "or_new";
+        a1.balance = {"USD", {{1000, "10.00"}}};
+        h1.accounts.push_back(a1);
+        UsageHistory h2;
+        int64_t sv = 0;
+        t.check(HistoryJson::Parse(HistoryJson::Dump(h1, 2000), h2, sv) &&
+                    h2.accounts.size() == 1 && h2.accounts[0].balance.samples.size() == 1 &&
+                    h2.accounts[0].balance.samples[0].total_raw == "10.00",
+                "daily: history.json 单条余额样本也可持久化（新账户关机不丢日初锚点）");
+    }
 }
 
 void TestHistoryJsonRoundtrip(T& t) {
@@ -2493,6 +3146,8 @@ void TestP0Redesign(T& t) {
     {
         auto k = GuessProviderFromKey("  sk-kimi-9f8e7d6c5b4a  \n");
         t.check(k.has_value() && *k == AccountType::Kimi, "p0-key: sk-kimi- → Kimi");
+        auto o = GuessProviderFromKey("  sk-or-v1-a1b2c3d4e5f67890  ");
+        t.check(o.has_value() && *o == AccountType::OpenRouter, "p0-key: sk-or-v1- → OpenRouter");
         auto g = GuessProviderFromKey("abcdef1234567890.SecretToken9876");
         t.check(g.has_value() && *g == AccountType::Glm, "p0-key: id.secret → GLM");
         auto d = GuessProviderFromKey("sk-1234567890abcdef");
@@ -2540,9 +3195,12 @@ void TestP0Redesign(T& t) {
         t.check(cards.size() == 1 && !cards[0].sub_pools.empty() &&
                     cards[0].sub_pools[0].name == L"Claude / GPT" &&
                     cards[0].sub_pools[0].summary.find(L"5h 100%") != npos &&
+                    cards[0].sub_pools[0].summary.find(L"7d 100%") != npos &&
                     cards[0].runway.verdict != RunwayVerdict::None &&
-                    cards[0].nearest_reset_sec > 0,
-                "p0-subpool: Antigravity Claude/GPT 池提权至 sub_pools 且填充续航结论");
+                    cards[0].nearest_reset_sec > 0 &&
+                    cards[0].rows.size() == 2 && cards[0].rows[0].reset_left_sec > 0 &&
+                    cards[0].rows[0].time_left_pct > 0.0f,
+                "p0-subpool: Antigravity Claude/GPT 池统一 7d 命名且填充单窗剩余时间比例");
 
         AccountConfig ds;
         ds.id = "ds1";
@@ -2569,8 +3227,9 @@ void TestFlyoutLayout(T& t) {
                     valid(L.header) && valid(L.btn_refresh) && valid(L.btn_pause) &&
                     valid(L.btn_studio) && valid(L.empty_box) && valid(L.empty_cta) &&
                     valid(L.footer) && valid(L.btn_add) && valid(L.btn_settings) &&
+                    L.btn_pause.top >= L.footer.top && L.btn_pause.bottom <= L.footer.bottom &&
                     !valid(L.banner) && !valid(L.paused_row),
-                "p1-flyout: 空态宽 384 DIP、自适应高度且顶/底栏控件齐全");
+                "p1-flyout: 空态宽 384 DIP、自适应高度、同步暂停归位底栏且控件齐全");
         int sc2 = 0;
         auto L192 = ui::ComputeFlyoutLayout(in, 192, sc2);
         t.check(L192.win_w == ui::kFlyoutWDip * 2 && L192.win_h == L.win_h * 2,
@@ -2586,13 +3245,14 @@ void TestFlyoutLayout(T& t) {
         in.rows = {{false, true}, {true, true}};
         int sc = 0;
         auto L = ui::ComputeFlyoutLayout(in, 96, sc);
-        t.check(L.rows.size() == 2 && (L.rows[0].row.bottom - L.rows[0].row.top) == 62 &&
-                    (L.rows[1].row.bottom - L.rows[1].row.top) == 86 &&
+        t.check(L.rows.size() == 2 && (L.rows[0].row.bottom - L.rows[0].row.top) == 78 &&
+                    (L.rows[1].row.bottom - L.rows[1].row.top) == 106 &&
+                    (L.rows[0].runway.bottom - L.rows[0].runway.top) == 24 &&
                     !valid(L.rows[0].sub_pool) && valid(L.rows[1].sub_pool) &&
                     valid(L.rows[0].pin_btn) && valid(L.rows[0].runway) &&
                     valid(L.paused_row) && valid(L.banner) && valid(L.banner_action) &&
                     valid(L.banner_dismiss) && (L.banner.bottom - L.banner.top) == 38,
-                "p1-flyout: 标准行 62 / 次级池行 86 / 38 DIP 发现横幅 / 已暂停行");
+                "p1-flyout: 标准 24 DIP 光柱行 78 / 次级池行 106 / 38 DIP 发现横幅 / 已暂停行");
 
         // 内联 Key 恢复展开：横幅升高到 86 DIP，露出输入框/保存/取消，隐藏旧按钮
         in.banner_inline_edit = true;
@@ -2603,18 +3263,18 @@ void TestFlyoutLayout(T& t) {
                     !valid(Le.banner_action) && Le.win_h == L.win_h + (86 - 38),
                 "p1-flyout: 401 内联修 Key 展开至 86 DIP 且整窗同步增长");
 
-        // 带重置倒计时行：纯重置行 80 DIP / 含次级池 104 DIP，且行间严格递增无重叠
+        // 带备用倒计时行：纯重置行 98 DIP / 含次级池 126 DIP，且行间严格递增无重叠
         ui::FlyoutIn rin;
         rin.rows = {{false, true, true}, {true, true, true}};
         int rsc = 0;
         auto Lr = ui::ComputeFlyoutLayout(rin, 96, rsc);
-        t.check(Lr.rows.size() == 2 && (Lr.rows[0].row.bottom - Lr.rows[0].row.top) == 80 &&
-                    (Lr.rows[1].row.bottom - Lr.rows[1].row.top) == 104 &&
+        t.check(Lr.rows.size() == 2 && (Lr.rows[0].row.bottom - Lr.rows[0].row.top) == 98 &&
+                    (Lr.rows[1].row.bottom - Lr.rows[1].row.top) == 126 &&
                     valid(Lr.rows[0].reset_row) &&
                     Lr.rows[0].reset_row.top >= Lr.rows[0].runway.bottom &&
                     valid(Lr.rows[1].reset_row) && valid(Lr.rows[1].sub_pool) &&
                     Lr.rows[1].sub_pool.top > Lr.rows[1].reset_row.bottom,
-                "p1-flyout: 重置倒计时行 80 DIP / 含次级池 104 DIP 且垂直无重叠");
+                "p1-flyout: 备用重置行 98 DIP / 含次级池 126 DIP 且垂直无重叠");
     }
 
     // 2b. 快览浮层重置时间文案格式化（纯函数）
@@ -2831,26 +3491,29 @@ void TestResetNotification(T& t) {
                 "notify: Reminder Toast 常驻提醒 + 「继续工作」按钮 + 提醒音");
     }
 
-    // 2. 配置往返（reset_trigger / reset_popup_mode + 越界钳制 + 旧配置兼容默认 0）
+    // 2. 配置往返（reset_trigger / reset_popup_mode / agent_priority_only + 越界钳制 + 默认值）
     {
         AppConfig c;
         c.notify.reset_reminder = true;
         c.notify.reset_trigger = 2;
         c.notify.reset_popup_mode = 1;
+        c.notify.agent_priority_only = false;
         std::string dump = ConfigIo::Dump(c);
         AppConfig back;
         t.check(ConfigIo::Load(dump, back) && back.notify.reset_reminder &&
-                    back.notify.reset_trigger == 2 && back.notify.reset_popup_mode == 1,
-                "notify: config 往返保留 reset_trigger / reset_popup_mode");
+                    back.notify.reset_trigger == 2 && back.notify.reset_popup_mode == 1 &&
+                    !back.notify.agent_priority_only,
+                "notify: config 往返保留 reset_trigger / reset_popup_mode / agent_priority_only");
         AppConfig old_cfg;
         t.check(ConfigIo::Load("{\"notify\":{\"enabled\":true,\"reset_reminder\":true}}", old_cfg) &&
-                    old_cfg.notify.reset_trigger == 0 && old_cfg.notify.reset_popup_mode == 0,
-                "notify: 旧版 config 缺新键时默认 0（全部重置 + 系统通知）");
+                    old_cfg.notify.reset_trigger == 3 && old_cfg.notify.reset_popup_mode == 0 &&
+                    old_cfg.notify.agent_priority_only,
+                "notify: 旧版 config 缺新键时默认 3（周重置+耗尽恢复）+ 手机仅高优");
         AppConfig clamp_cfg;
         t.check(ConfigIo::Load("{\"notify\":{\"reset_trigger\":99,\"reset_popup_mode\":-5}}",
                                clamp_cfg) &&
-                    clamp_cfg.notify.reset_trigger == 2 && clamp_cfg.notify.reset_popup_mode == 0,
-                "notify: 非法枚举值读取时安全钳制在 0..2");
+                    clamp_cfg.notify.reset_trigger == 3 && clamp_cfg.notify.reset_popup_mode == 0,
+                "notify: 非法枚举值读取时安全钳制在 0..3 / 0..2");
     }
 
     auto mk_win = [](const char* key, const char* label, int pct, bool has_reset, int64_t reset_utc,
@@ -2937,13 +3600,14 @@ void TestResetNotification(T& t) {
                 "notify: 耗尽弹窗模式(2)在同池仍阻塞时不强弹「继续工作」独立窗");
     }
 
-    // 5. Antigravity：满额后 resetTime 消失 + 双池互不阻塞
+        // 5. Antigravity：满额后 resetTime 消失 + 双池互不阻塞
     {
         AccountConfig acc;
         acc.id = "ag";
         acc.type = AccountType::Antigravity;
         acc.alias = "Antigravity";
         NotifyConfig nc;
+        nc.reset_trigger = 0;
         AccountNotifyTrack tr;
         tr.id = acc.id;
         ProviderSnapshot s1;
@@ -3018,6 +3682,91 @@ void TestResetNotification(T& t) {
         t.check(!ShouldUseFloatingPopup(0, eb4) && ShouldUseFloatingPopup(1, ea4) &&
                     !ShouldUseFloatingPopup(2, ea4) && ShouldUseFloatingPopup(2, eb4),
                 "notify: reset_popup_mode 0/1/2 分流正确");
+
+        // trigger=3（默认：周重置 + 任意耗尽恢复）：5h 未耗尽重置静默，5h 耗尽恢复放行，7d 留余重置放行！
+        nc.reset_trigger = 3;
+        AccountConfig codex_acc;
+        codex_acc.id = "codex";
+        codex_acc.type = AccountType::Codex;
+        codex_acc.alias = "Codex";
+        AccountNotifyTrack tr3;
+        ProviderSnapshot c1;
+        c1.windows = {mk_win("codex_5h", "5h余", 40, true, 10000),
+                      mk_win("codex_7d", "7d余", 32, true, 500000)};
+        EvaluateQuotaReset(tr3, codex_acc, c1, nc);
+        // 5h 40%→100% 未耗尽重置 → 抑制！
+        ProviderSnapshot c2;
+        c2.windows = {mk_win("codex_5h", "5h余", 100, true, 28000),
+                      mk_win("codex_7d", "7d余", 32, true, 500000)};
+        t.check(!EvaluateQuotaReset(tr3, codex_acc, c2, nc).triggered,
+                "notify: trigger=周重置/耗尽 抑制 5h 未耗尽常规重置");
+        // 7d 32%→100% 周重置（未打到 0%）→ 放行且标记 has_long_cycle + 高优！
+        ProviderSnapshot c3;
+        c3.windows = {mk_win("codex_5h", "5h余", 100, true, 28000),
+                      mk_win("codex_7d", "7d余", 100, true, 1104800)};
+        auto ec3 = EvaluateQuotaReset(tr3, codex_acc, c3, nc);
+        t.check(ec3.triggered && !ec3.from_exhausted && ec3.has_long_cycle &&
+                    ec3.title.find(L"周额度已重置") != std::wstring::npos &&
+                    IsHighPriorityResetEvent(ec3),
+                "notify: trigger=周重置/耗尽 放行留余周重置并标为高优");
+        // 5h 0%→100% 耗尽恢复 → 放行且高优！
+        ProviderSnapshot c4;
+        c4.windows = {mk_win("codex_5h", "5h余", 0, true, 46000),
+                      mk_win("codex_7d", "7d余", 80, true, 1104800)};
+        EvaluateQuotaReset(tr3, codex_acc, c4, nc);
+        ProviderSnapshot c5;
+        c5.windows = {mk_win("codex_5h", "5h余", 100, true, 64000),
+                      mk_win("codex_7d", "7d余", 80, true, 1104800)};
+        auto ec5 = EvaluateQuotaReset(tr3, codex_acc, c5, nc);
+        t.check(ec5.triggered && ec5.from_exhausted && !ec5.has_long_cycle &&
+                    IsHighPriorityResetEvent(ec5),
+                "notify: trigger=周重置/耗尽 放行 5h 耗尽恢复并标为高优");
+
+        // 手机推送分级过滤（agent_priority_only）
+        NotifyConfig acfg;
+        acfg.agent_enabled = true;
+        acfg.agent_priority_only = true;
+        t.check(ShouldForwardAgentAlert(acfg, true) && !ShouldForwardAgentAlert(acfg, false),
+                "notify: 手机推送默认仅高优放行高优事件、抑制常规事件");
+        acfg.agent_priority_only = false;
+        t.check(ShouldForwardAgentAlert(acfg, false),
+                "notify: 手机推送切「全部提醒」后放行常规事件");
+
+        // 低额预警：纳入 Codex + 附带窗口名与重置倒计时 + 逐窗口滞回
+        AccountNotifyTrack tr_low;
+        NotifyConfig lcfg;
+        lcfg.enabled = true;
+        lcfg.kimi_threshold_pct = 20;
+        const int64_t now_u = 100000;
+        ProviderSnapshot l1;
+        l1.windows = {mk_win("codex_5h", "5h余", 15, true, now_u + 5400),
+                      mk_win("codex_7d", "7d余", 45, true, now_u + 3 * 86400)};
+        auto le1 = EvaluateLowQuotaAlert(tr_low, codex_acc, l1, lcfg, now_u);
+        t.check(le1.triggered && le1.body.find(L"Codex（5h）") != std::wstring::npos &&
+                    le1.body.find(L"15%") != std::wstring::npos &&
+                    le1.body.find(L"后重置") != std::wstring::npos,
+                "notify: 低额预警纳入 Codex 并附带窗口名与重置倒计时");
+        // 同窗持续低额不重复触发；另一窗口(7d)新跌破时仍独立触发！
+        ProviderSnapshot l2;
+        l2.windows = {mk_win("codex_5h", "5h余", 12, true, now_u + 5000),
+                      mk_win("codex_7d", "7d余", 18, true, now_u + 2 * 86400)};
+        auto le2 = EvaluateLowQuotaAlert(tr_low, codex_acc, l2, lcfg, now_u);
+        t.check(le2.triggered && le2.body.find(L"7d") != std::wstring::npos &&
+                    le2.body.find(L"5h") == std::wstring::npos &&
+                    le2.body.find(L"后重置") != std::wstring::npos,
+                "notify: 逐窗口滞回——5h 已报不重复，7d 新跌破独立提醒");
+        // 5h 恢复到 >25% 后再次跌破应重新触发
+        ProviderSnapshot l3;
+        l3.windows = {mk_win("codex_5h", "5h余", 100, true, now_u + 18000),
+                      mk_win("codex_7d", "7d余", 18, true, now_u + 2 * 86400)};
+        t.check(!EvaluateLowQuotaAlert(tr_low, codex_acc, l3, lcfg, now_u).triggered,
+                "notify: 5h 回满重新武装、7d 仍处滞回不重复");
+        ProviderSnapshot l4;
+        l4.windows = {mk_win("codex_5h", "5h余", 10, true, now_u + 12000),
+                      mk_win("codex_7d", "7d余", 18, true, now_u + 2 * 86400)};
+        auto le4 = EvaluateLowQuotaAlert(tr_low, codex_acc, l4, lcfg, now_u);
+        t.check(le4.triggered && le4.body.find(L"5h") != std::wstring::npos,
+                "notify: 5h 回升超滞回区后再跌破重新触发");
     }
 
     // 7. 调度器重置边界及时补查（ComputeNextPollDelaySec）
@@ -3257,6 +4006,68 @@ void TestAihotPendingNotices(T& t) {
                 restored.aihot_pending.front().body == "额度重置\n预告时间 北京时间 12-03 09:30\n所有用户",
             "aihot: 仅有待确认记录的缓存能跨重启恢复，保留顺序和正文");
 
+    // 账户关联：仅提醒已启用平台 + 附带当前周余量（第 4 行正文）+ 任务栏即将重置/预告判定
+    {
+        AccountConfig c_acc;
+        c_acc.id = "codex";
+        c_acc.type = AccountType::Codex;
+        c_acc.alias = "Codex";
+        c_acc.enabled = true;
+        ProviderSnapshot c_snap;
+        c_snap.status = FetchStatus::Ok;
+        c_snap.last_success_at_utc = 10000;
+        QuotaWindow w5;
+        w5.stable_key = "codex_5h";
+        w5.label = "5h余";
+        w5.availability = Availability::Known;
+        w5.remaining_percent = 60;
+        w5.used_percent_raw = 40;
+        w5.has_reset = true;
+        w5.reset_at_utc = 10000 + 2 * 3600;
+        QuotaWindow w7;
+        w7.stable_key = "codex_7d";
+        w7.label = "7d余";
+        w7.period_kind = PeriodKind::Weekly;
+        w7.duration_seconds = 7LL * 86400;
+        w7.availability = Availability::Known;
+        w7.remaining_percent = 28;
+        w7.used_percent_raw = 72;
+        w7.has_reset = true;
+        w7.reset_at_utc = 10000 + 14 * 3600;
+        c_snap.windows = {w5, w7};
+
+        AccountConfig ag_paused;
+        ag_paused.id = "ag";
+        ag_paused.type = AccountType::Antigravity;
+        ag_paused.enabled = false;
+        ProviderSnapshot ag_snap;
+
+        std::vector<AccountView> views = {{&c_acc, &c_snap}, {&ag_paused, &ag_snap}};
+        t.check(ShouldNotifyAihotSource(kAihotResetSources[0], views) &&
+                    !ShouldNotifyAihotSource(kAihotResetSources[1], views) &&
+                    !ShouldNotifyAihotSource(kAihotResetSources[2], views) &&
+                    !ShouldNotifyAihotSource(kAihotResetSources[3], views),
+                "aihot: 仅对已添加且未暂停的平台触发自动提醒（暂停/未接入平台不打扰）");
+
+        const std::string hint = FormatAihotAccountQuotaHint(kAihotResetSources[0], views);
+        t.check(hint.find("28%") != std::string::npos && hint.find("用完") != std::string::npos,
+                "aihot: 自动生成本机账户当前周余量提示");
+        const auto with_hint = MakeAihotPendingNotice(kAihotResetSources[0], reset, hint);
+        const auto p4 =
+            notify::BuildAihotPopupText(Utf8ToWide(with_hint.title), Utf8ToWide(with_hint.body));
+        t.check(p4.scope == L"所有用户" && p4.quota_hint.find(L"28%") != std::wstring::npos,
+                "aihot: 4 行通知在弹窗中独立解析 quota_hint 而不污染适用范围");
+
+        // BuildEmbedItems：周窗 ≤24h 标记 weekly_reset_soon + reset_soon + 生成悬停倒计时文案
+        DisplayOptions dopt;
+        const auto emb = BuildEmbedItems({{&c_acc, &c_snap}}, dopt, 10000, 1000, 300);
+        t.check(emb.size() == 1 && emb[0].reset_soon && emb[0].weekly_reset_soon &&
+                    emb[0].reset_badge == L"即将重置" &&
+                    emb[0].reset_tip.find(L"14小时后重置") != std::wstring::npos &&
+                    emb[0].reset_tip.find(L"28%") != std::wstring::npos,
+                "embed: 周窗 ≤24h 标「即将重置」并产出多行重置倒计时悬停文案");
+    }
+
     cache.aihot_notified.emplace(codex.key, 1798992000);
     cache.aihot_pending.pop_front();
     t.check(CacheJson::Parse(CacheJson::Dump(cache), restored) && restored.aihot_pending.size() == 1 &&
@@ -3276,6 +4087,406 @@ void TestAihotPendingNotices(T& t) {
             "aihot: 异常长的弹窗正文有界且保持 UTF-8 完整");
 }
 
+void TestProviderIcons(T& t) {
+    ProviderIconsInit();
+    bool all_ready = true;
+    bool all_128 = true;
+    for (int i = 0; i < kAccountTypeCount; ++i) {
+        const auto at = (AccountType)i;
+        if (!ProviderIconReady(at)) all_ready = false;
+        UINT side = 0;
+        const BYTE* px = ProviderIconPixels(at, side, true);
+        if (!px || side != 128) all_128 = false;
+    }
+    t.check(all_ready && all_128, "icons: 六家原厂图标均从 RCDATA 解码为 128×128");
+    t.check(ProviderIconIsGlyph(AccountType::Codex) &&
+                ProviderIconIsGlyph(AccountType::Antigravity) &&
+                !ProviderIconIsGlyph(AccountType::Kimi) &&
+                !ProviderIconIsGlyph(AccountType::Glm) &&
+                !ProviderIconIsGlyph(AccountType::Deepseek) &&
+                !ProviderIconIsGlyph(AccountType::OpenRouter),
+            "icons: 仅 Codex 与 Antigravity 判定为透明底纯图形");
+
+    // Antigravity 新版为透明底彩虹 A（四角与顶边中点全透明，中心不透明）
+    UINT ag_side = 0;
+    const BYTE* ag = ProviderIconPixels(AccountType::Antigravity, ag_side, true);
+    const BYTE ag_corner_a = ag ? ag[3] : 255;
+    const BYTE ag_top_a = ag ? ag[(2 * 128 + 64) * 4 + 3] : 255;
+    const BYTE ag_mid_a = ag ? ag[(64 * 128 + 64) * 4 + 3] : 0;
+    t.check(ag && ag_corner_a == 0 && ag_top_a == 0 && ag_mid_a == 255,
+            "icons: Antigravity 为透明底彩虹拱形（无白底方芯片）");
+
+    // Codex 深底取白、浅底取深墨（同一 alpha 掩码，像素明显暗化，GDI+ 位图独立）
+    UINT cdx_s1 = 0, cdx_s2 = 0;
+    const BYTE* cdx_light = ProviderIconPixels(AccountType::Codex, cdx_s1, true);
+    const BYTE* cdx_dark = ProviderIconPixels(AccountType::Codex, cdx_s2, false);
+    int opaque_cnt = 0;
+    bool alpha_match = true;
+    bool ink_ok = true;
+    if (cdx_light && cdx_dark && cdx_s1 == 128 && cdx_s2 == 128) {
+        for (size_t i = 0; i < 128u * 128u; ++i) {
+            const BYTE a1 = cdx_light[i * 4 + 3], a2 = cdx_dark[i * 4 + 3];
+            if (a1 != a2) alpha_match = false;
+            if (a1 == 255) {
+                ++opaque_cnt;
+                if (cdx_light[i * 4 + 2] < 240 || cdx_dark[i * 4 + 2] > 48) ink_ok = false;
+            }
+        }
+    }
+    t.check(opaque_cnt > 1000 && alpha_match && ink_ok &&
+                ProviderGpBitmap(AccountType::Codex, true) !=
+                    ProviderGpBitmap(AccountType::Codex, false),
+            "icons: Codex 深/浅底自动切换白/深墨且保留完整 alpha 掩码");
+}
+
+// ---------- OpenRouter（/api/v1/credits + /api/v1/key 双端点自适应） ----------
+void TestOpenRouter(T& t) {
+    const int64_t now = MakeUnixForTest(2026, 12, 10, 10, 0, 0);
+    const int64_t mono = NowMono();
+
+    // 1. 分派表 / 请求规格 / 辅助判定
+    const ProviderOps& ops = ProviderOpsOf(AccountType::OpenRouter);
+    t.check(std::string(ops.id) == "openrouter" && ops.badge == L'O' && ops.uses_api_key &&
+                !ops.local_hub && std::string(ops.contract) == kOpenRouterContract &&
+                ops.build_fallback_request != nullptr &&
+                std::string(ops.default_alias) == "OpenRouter",
+            "or: ProviderOps 分派表完整（含 403 回退端点）");
+    t.check(ProviderOpsById("openrouter") == &ops && ProviderOpsByBadge(L'O').badge == L'O',
+            "or: 按 id 与徽章查表一致");
+    t.check(!ProviderSingleCard(AccountType::OpenRouter) &&
+                !ProviderAlertCapable(AccountType::OpenRouter) &&
+                ProviderIsMoneyAccount(AccountType::OpenRouter) &&
+                std::wstring(ProviderCurrencySymbol(AccountType::OpenRouter)) == L"$",
+            "or: 支持多卡、归属美元金额类账户");
+    const auto spec_main = BuildOpenRouterRequest({});
+    const auto spec_fb = BuildOpenRouterKeyRequest({});
+    t.check(spec_main.url == "https://openrouter.ai/api/v1/credits" && spec_main.auth_bearer &&
+                spec_fb.url == "https://openrouter.ai/api/v1/key" && spec_fb.auth_bearer,
+            "or: 主端点 /credits 与回退端点 /key 请求规格正确");
+
+    // 2. 解析 /api/v1/credits（Management Key 账户余额）
+    {
+        const std::string body = R"({"data":{"total_credits":100.5,"total_usage":25.75}})";
+        ParseResult r = ParseOpenRouterResponse(body, now, mono);
+        t.check(r.ok && !r.protocol_error && r.balances.size() == 1 &&
+                    r.balances[0].currency == "USD" && r.balances[0].kind == "credits" &&
+                    r.balances[0].total_raw == "74.75" && r.balances[0].topped_raw == "100.50" &&
+                    r.balances[0].spend_total_raw == "25.75",
+                "or: /credits 精确十进制减法计算剩余余额");
+
+        // 科学计数法微小消耗 + 极小正余额
+        ParseResult tiny = ParseOpenRouterResponse(
+            R"({"data":{"total_credits":0.005,"total_usage":4.5e-7}})", now, mono);
+        t.check(tiny.ok && tiny.balances.size() == 1 &&
+                    FormatMoney(ParseDecimal(tiny.balances[0].total_raw), "USD") == "<$0.01",
+                "or: /credits 兼容科学计数法与 <$0.01 展示");
+
+        // 超支负余额保留符号
+        ParseResult neg = ParseOpenRouterResponse(
+            R"({"data":{"total_credits":10.0,"total_usage":10.25}})", now, mono);
+        t.check(neg.ok && neg.balances.size() == 1 && neg.balances[0].total_raw == "-0.25",
+                "or: /credits 超支负值保留十进制符号");
+    }
+
+    // 3. 解析 /api/v1/key（普通 Key：有预算上限 + 免费模型日额）
+    {
+        const std::string body =
+            R"({"data":{"label":"sk-or-v1-au7...890","limit":100,"limit_remaining":74.5,)"
+            R"("limit_reset":"monthly","usage":25.5,"usage_daily":1.25,"usage_weekly":8.4,)"
+            R"("usage_monthly":25.5,"is_free_tier":false,"is_management_key":false,)"
+            R"("effective_budget":{"limit_usd":50,"remaining_usd":17.5,"spend_usd":32.5,)"
+            R"("reset_interval":"weekly","resets_at":"2026-12-14T00:00:00.000Z","scope":"member"},)"
+            R"("free_model_daily_requests":{"limit":50,"used":12,"remaining":38}}})";
+        ParseResult r = ParseOpenRouterResponse(body, now, mono);
+        const QuotaWindow* bw = nullptr;
+        const QuotaWindow* fw = nullptr;
+        for (const auto& w : r.windows) {
+            if (w.stable_key == "or_budget") bw = &w;
+            if (w.stable_key == "or_free_day") fw = &w;
+        }
+        t.check(r.ok && r.balances.size() == 1 && r.balances[0].kind == "budget" &&
+                    r.balances[0].total_raw == "17.50" && r.balances[0].topped_raw == "50.00" &&
+                    r.balances[0].spend_daily_raw == "1.25" &&
+                    r.balances[0].spend_weekly_raw == "8.40" &&
+                    r.balances[0].spend_monthly_raw == "25.50",
+                "or: /key 优先采用 effective_budget 剩余预算并保留日/周/月消耗");
+        t.check(bw && bw->remaining_percent == 35 && bw->has_reset &&
+                    bw->reset_at_utc == MakeUnixForTest(2026, 12, 14, 0, 0, 0),
+                "or: /key or_budget 百分比与 resets_at 正确");
+        t.check(fw && fw->remaining_percent == 76 && fw->has_remaining && fw->remaining == 38 &&
+                    fw->limit == 50 && fw->has_reset &&
+                    fw->reset_at_utc == MakeUnixForTest(2026, 12, 11, 0, 0, 0),
+                "or: /key free_model_daily_requests 解析与 UTC 午夜重置正确");
+
+        // 仅有 Key 自身 limit + limit_reset:"monthly"（无 effective_budget）
+        const std::string key_lim =
+            R"({"data":{"limit":100,"limit_remaining":74.5,"limit_reset":"monthly",)"
+            R"("usage":25.5,"usage_daily":0.5,"usage_weekly":5.0,"usage_monthly":25.5}})";
+        ParseResult r2 = ParseOpenRouterResponse(key_lim, now, mono);
+        t.check(r2.ok && r2.balances.size() == 1 && r2.balances[0].kind == "budget" &&
+                    r2.balances[0].total_raw == "74.50" && r2.windows.size() == 1 &&
+                    r2.windows[0].stable_key == "or_budget" &&
+                    r2.windows[0].remaining_percent == 74 && r2.windows[0].has_reset &&
+                    r2.windows[0].reset_at_utc == MakeUnixForTest(2027, 1, 1, 0, 0, 0),
+                "or: /key limit_reset=monthly 推算下月 1 日 UTC 重置与剩余 74%");
+    }
+
+    // 4. 解析 /api/v1/key（普通 Key：无预算上限 → 主显示本月已用/累计已用）
+    {
+        const std::string body =
+            R"({"data":{"label":"sk-or-v1-unlim","limit":null,"limit_remaining":null,)"
+            R"("limit_reset":null,"effective_budget":null,"usage":45.8,"usage_daily":0.45,)"
+            R"("usage_weekly":3.2,"usage_monthly":12.4,"is_free_tier":false,)"
+            R"("free_model_daily_requests":{"limit":1000,"used":20,"remaining":980}}})";
+        ParseResult r = ParseOpenRouterResponse(body, now, mono);
+        t.check(r.ok && r.balances.size() == 1 && r.balances[0].kind == "spend" &&
+                    r.balances[0].total_raw == "12.40" && r.balances[0].spend_daily_raw == "0.45" &&
+                    r.balances[0].spend_total_raw == "45.80" && r.windows.size() == 1 &&
+                    r.windows[0].stable_key == "or_free_day",
+                "or: /key 无上限时主值取本月已用并附免费模型日额");
+
+        // 缺 usage_monthly 时回退累计 usage
+        const std::string body_tot =
+            R"({"data":{"limit":null,"limit_remaining":null,"usage":19.25}})";
+        ParseResult r2 = ParseOpenRouterResponse(body_tot, now, mono);
+        t.check(r2.ok && r2.balances.size() == 1 && r2.balances[0].kind == "spend" &&
+                    r2.balances[0].total_raw == "19.25" && r2.balances[0].spend_monthly_raw.empty(),
+                "or: /key 无 usage_monthly 时回退累计已用");
+    }
+
+    // 5. 解析器错误与信封分类
+    {
+        t.check(ParseOpenRouterResponse("not json", now, mono).protocol_error &&
+                    ParseOpenRouterResponse(R"({"data":{}})", now, mono).protocol_error,
+                "or: 非法 JSON 或空 data → protocol_error");
+        ParseResult e401 = ParseOpenRouterResponse(
+            R"({"error":{"code":401,"message":"Invalid credentials"}})", now, mono);
+        t.check(!e401.ok && !e401.protocol_error && e401.failure == ParseFailure::ServerAuth &&
+                    e401.server_code == "401",
+                "or: error 信封 401 → ServerAuth");
+        ParseResult e500 = ParseOpenRouterResponse(
+            R"({"error":{"code":500,"message":"Internal error"}})", now, mono);
+        t.check(!e500.ok && !e500.protocol_error && e500.failure == ParseFailure::ServerTransient,
+                "or: error 信封 500 → ServerTransient");
+    }
+
+    // 6. 配置落盘契约（type=5）与 SnapshotJson 往返
+    {
+        AppConfig cfg;
+        t.check(ConfigIo::Load(
+                    R"({"config_version":2,"display":{},"query":{},"notify":{},"account_seq":6,"accounts":[)"
+                    R"({"id":"acc6","type":5,"alias":"OR","enabled":true,"cred_rev":2,"alert_cny":10.0},)"
+                    R"({"id":"acc7","type":99}]})",
+                    cfg) &&
+                    cfg.accounts.size() == 1 && cfg.accounts[0].type == AccountType::OpenRouter &&
+                    cfg.accounts[0].cred_rev == 2 && std::fabs(cfg.accounts[0].alert_cny - 10.0) < 0.01,
+                "or: type=5 读回为 OpenRouter 且未知 type 丢弃");
+        bool no_default = true;
+        for (const auto& a : AppConfig::Defaults())
+            no_default = no_default && a.type != AccountType::OpenRouter;
+        t.check(no_default, "or: 默认账户集不含 OpenRouter（按需添加）");
+
+        ParseResult pr = ParseOpenRouterResponse(
+            R"({"data":{"limit":50,"limit_remaining":17.5,"limit_reset":"weekly",)"
+            R"("usage":32.5,"usage_daily":1.25,"usage_weekly":10.0,"usage_monthly":25.0}})",
+            now, mono);
+        ProviderSnapshot orig;
+        orig.provider_id = kProviderOpenRouter;
+        orig.account_id = "acc6";
+        orig.credential_revision = 2;
+        orig.status = FetchStatus::Ok;
+        orig.last_success_at_utc = now;
+        orig.balances = pr.balances;
+        orig.windows = pr.windows;
+        ProviderSnapshot back;
+        t.check(SnapshotJson::Parse(SnapshotJson::Dump(orig), back) && back.balances.size() == 1 &&
+                    back.balances[0].kind == "budget" && back.balances[0].total_raw == "17.50" &&
+                    back.balances[0].spend_daily_raw == "1.25" &&
+                    back.balances[0].spend_weekly_raw == "10.00" &&
+                    back.balances[0].spend_monthly_raw == "25.00" &&
+                    back.balances[0].spend_total_raw == "32.50",
+                "or: SnapshotJson 往返完整保留 kind 与日/周/月/累计消耗");
+    }
+
+    // 7. 显示模型四路（credits / budget / spend）与历史/检查器趋势
+    {
+        AccountConfig acc;
+        acc.id = "or1";
+        acc.type = AccountType::OpenRouter;
+        acc.alias = "OpenRouter";
+        acc.cred_rev = 1;
+        DisplayOptions opt;
+
+        auto flat_of = [](const DisplayModel& m) {
+            std::wstring s;
+            if (!m.lines.empty())
+                for (const auto& seg : m.lines[0]) s += seg.text;
+            return s;
+        };
+
+        // 7a: Credits 模式（余额 $74.75）
+        ProviderSnapshot s_cred = MakeOpenRouterTestSnapshot(now);
+        s_cred.last_success_mono = mono;
+        s_cred.balances[0].observed_mono = mono;
+        std::vector<AccountView> v_cred = {{&acc, &s_cred}};
+        t.check(flat_of(BuildDisplayModel(v_cred, opt, now, mono, 300)) == L"OpenRouter $74.75",
+                "or: credits 常驻行显示美元余额");
+        auto rng_cred = BuildRingItems(v_cred, opt, now, mono, 300);
+        t.check(rng_cred.size() == 1 && rng_cred[0].center == L"$74" && rng_cred[0].full_ring &&
+                    !rng_cred[0].low && !rng_cred[0].empty,
+                "or: credits 圆环满环 + 紧凑整数美元");
+        auto cards_cred = BuildDetailCards(v_cred, now, 300);
+        t.check(cards_cred.size() == 1 && cards_cred[0].rows.size() == 1 &&
+                    cards_cred[0].rows[0].label == L"USD" &&
+                    cards_cred[0].rows[0].value_text == L"$74.75" &&
+                    cards_cred[0].rows[0].reset_text == L"可用余额" &&
+                    cards_cred[0].sub_pools.size() == 1 &&
+                    cards_cred[0].sub_pools[0].summary.find(L"$100.50") != std::wstring::npos &&
+                    FormatFlyoutResetText(cards_cred[0]).empty(),
+                "or: credits 卡片展示 USD 余额与总额/已用构成");
+
+        // 7b: Budget 模式（圆环走 or_budget 剩余比例弧）
+        ParseResult pr_bud = ParseOpenRouterResponse(
+            R"({"data":{"limit":100,"limit_remaining":35.0,"limit_reset":"monthly",)"
+            R"("usage":65.0,"usage_daily":2.5,"free_model_daily_requests":{"limit":50,"used":10,"remaining":40}}})",
+            now, mono);
+        ProviderSnapshot s_bud = MakeOpenRouterTestSnapshot(now);
+        s_bud.last_success_mono = mono;
+        s_bud.balances = pr_bud.balances;
+        s_bud.windows = pr_bud.windows;
+        std::vector<AccountView> v_bud = {{&acc, &s_bud}};
+        auto rng_bud = BuildRingItems(v_bud, opt, now, mono, 300);
+        t.check(rng_bud.size() == 1 && !rng_bud[0].full_ring && rng_bud[0].arc_percent == 35 &&
+                    rng_bud[0].center == L"$35",
+                "or: budget 圆环弧度反映预算剩余比例");
+        auto cards_bud = BuildDetailCards(v_bud, now, 300);
+        t.check(cards_bud.size() == 1 && cards_bud[0].rows.size() == 1 &&
+                    cards_bud[0].rows[0].reset_text == L"剩余预算" &&
+                    cards_bud[0].spend_text == L"今日消耗 $2.50" &&
+                    cards_bud[0].sub_pools.size() == 2 &&
+                    cards_bud[0].sub_pools[1].name == L"免费模型日额",
+                "or: budget 卡片展示剩余预算、今日消耗与免费模型日额");
+
+        // 7c: Spend 模式（无上限 Key：0 已用绝不报低余额/红灯，嵌入隐藏标签剥去"月用 "）
+        ParseResult pr_sp = ParseOpenRouterResponse(
+            R"({"data":{"limit":null,"limit_remaining":null,"usage":0,"usage_daily":0,)"
+            R"("usage_weekly":0,"usage_monthly":0,"free_model_daily_requests":{"limit":50,"used":5,"remaining":45}}})",
+            now, mono);
+        ProviderSnapshot s_sp = MakeOpenRouterTestSnapshot(now);
+        s_sp.last_success_mono = mono;
+        s_sp.balances = pr_sp.balances;
+        s_sp.windows = pr_sp.windows;
+        std::vector<AccountView> v_sp = {{&acc, &s_sp}};
+        t.check(flat_of(BuildDisplayModel(v_sp, opt, now, mono, 300)) == L"OpenRouter 月用 $0.00",
+                "or: spend 无上限常驻行显示月用金额");
+        DisplayOptions opt_nw = opt;
+        opt_nw.embed_show_windows = false;
+        auto emb_nw = BuildEmbedItems(v_sp, opt_nw, now, mono, 300);
+        t.check(emb_nw.size() == 1 && emb_nw[0].values.size() == 1 &&
+                    emb_nw[0].values[0].text == L"$0.00",
+                "or: spend 嵌入关闭窗口标签后仅保留金额");
+        auto rng_sp = BuildRingItems(v_sp, opt, now, mono, 300);
+        t.check(rng_sp.size() == 1 && !rng_sp[0].low && !rng_sp[0].empty,
+                "or: spend 已用 $0.00 不误报低额或耗尽红灯");
+        auto cards_sp = BuildDetailCards(v_sp, now, 300);
+        t.check(cards_sp.size() == 1 && cards_sp[0].rows.size() == 1 &&
+                    cards_sp[0].rows[0].reset_text == L"本月已用" &&
+                    cards_sp[0].rows[0].tone == DetailTone::Neutral &&
+                    cards_sp[0].sub_pools.size() == 2 &&
+                    cards_sp[0].sub_pools[0].name == L"周期消耗" &&
+                    cards_sp[0].sub_pools[1].name == L"免费模型日额",
+                "or: spend 卡片主显本月已用，次级条展示周期消耗与免费模型日额");
+
+        // 7d: 历史采样与检查器趋势（USD 单位 + 免费日额切页）
+        UsageHistory hist;
+        AccountHistory ah;
+        ah.account_id = acc.id;
+        RecordSnapshotSamples(ah, acc, s_bud, now - 3600);
+        s_bud.balances[0].total_raw = "32.00";
+        RecordSnapshotSamples(ah, acc, s_bud, now);
+        hist.accounts.push_back(std::move(ah));
+        t.check(AccountHasTrend(hist, acc, s_bud), "or: 采样 2 点后 AccountHasTrend 为真");
+        const auto ts0 = ui::ExtractTrendSeries(hist, acc, s_bud, 0, 1, now);
+        const auto ts1 = ui::ExtractTrendSeries(hist, acc, s_bud, 1, 1, now);
+        t.check(!ts0.is_percent && ts0.unit == L"$" && ts0.points.size() == 2 &&
+                    ts0.tabs.size() >= 2 && ts0.tabs[0].label == L"剩余预算" && ts1.is_percent &&
+                    ts1.unit == L"%",
+                "or: 检查器趋势首 tab 为 USD 曲线，可切至百分比窗口 tab");
+    }
+
+    // 8. 调度器双端点 403 自动回退状态机
+    {
+        struct OrHost : ISchedulerHost {
+            AppConfig cfg;
+            ProviderSnapshot snap;
+            AppConfig& Cfg() override { return cfg; }
+            size_t AccountCount() override { return cfg.accounts.size(); }
+            const AccountConfig& AccountAt(size_t i) override { return cfg.accounts[i]; }
+            ProviderSnapshot* FindSnap(const std::string& id) override {
+                return id == "or_s" ? &snap : nullptr;
+            }
+            std::string GetKey(const AccountConfig&) override { return "sk-or-v1-testkey1234"; }
+            std::string GetAccountId(const AccountConfig&) override { return {}; }
+            std::string GetEndpointBase(const AccountConfig&) override { return {}; }
+            void OnSnapshotsChanged(bool) override {}
+            void OnNotifyThreshold(const AccountConfig&) override {}
+            bool IsShuttingDown() const override { return false; }
+        } host;
+        AccountConfig acc;
+        acc.id = "or_s";
+        acc.type = AccountType::OpenRouter;
+        acc.cred_rev = 1;
+        host.cfg.accounts.push_back(acc);
+        host.snap.provider_id = kProviderOpenRouter;
+        host.snap.account_id = "or_s";
+        host.snap.credential_revision = 1;
+        host.snap.status = FetchStatus::Fetching;
+
+        Scheduler sch;
+        sch.Init(&host, nullptr, nullptr);
+        sch.OnSettingsChanged();
+
+        auto reply = [&](int status, const char* body) {
+            HttpResponse r;
+            r.provider_id = kProviderOpenRouter;
+            r.account_id = "or_s";
+            r.credential_revision = host.cfg.accounts[0].cred_rev;
+            r.http_status = status;
+            if (body) r.body = body;
+            sch.OnResponse(std::move(r));
+        };
+
+        // 首次 403（普通 Key 打 /credits）→ 自动切回退端点，不停机
+        t.check(!sch.UsingFallbackEndpoint("or_s"), "or-sched: 初始走主端点 /credits");
+        reply(403, R"({"error":{"code":403,"message":"Only management keys"}})");
+        t.check(sch.UsingFallbackEndpoint("or_s") && host.snap.status == FetchStatus::Fetching,
+                "or-sched: 主端点 403 自动切至回退端点 /key 且不停机");
+
+        // 回退端点返回 200 /key 数据 → 成功发布快照且记住回退端点
+        reply(200, R"({"data":{"limit":null,"usage":12.5,"usage_monthly":4.2,"usage_daily":0.3}})");
+        t.check(host.snap.status == FetchStatus::Ok &&
+                    host.snap.contract_revision == kOpenRouterContract &&
+                    host.snap.balances.size() == 1 && host.snap.balances[0].total_raw == "4.20" &&
+                    sch.UsingFallbackEndpoint("or_s"),
+                "or-sched: 回退端点 200 发布快照并保持记住回退态");
+
+        // 若回退端点本身也 403 → 不死循环，正常停机 AuthError
+        reply(403, nullptr);
+        t.check(host.snap.status == FetchStatus::AuthError,
+                "or-sched: 回退端点再遇 403 停机 AuthError（杜绝循环）");
+
+        // 换 Key（递增 cred_rev + OnAccountChanged）→ 重置回退标志，重新优先试主端点
+        host.cfg.accounts[0].cred_rev = 2;
+        sch.OnAccountChanged("or_s");
+        t.check(!sch.UsingFallbackEndpoint("or_s"), "or-sched: 换 Key 重置回退标志");
+
+        // 主端点 401（无效 Key）→ 直接停机，不触发 403 回退
+        reply(401, nullptr);
+        t.check(host.snap.status == FetchStatus::AuthError && !sch.UsingFallbackEndpoint("or_s"),
+                "or-sched: 401 直接 AuthError 不切回退端点");
+    }
+}
+
 } // namespace
 
 int RunSelfTests() {
@@ -3287,6 +4498,7 @@ int RunSelfTests() {
     TestCodexParse(t);
     TestGlmParse(t);
     TestAntigravity(t);
+    TestOpenRouter(t);
     TestUserAgent(t);
     TestJsonBounds(t);
     TestMoney(t);
@@ -3295,6 +4507,7 @@ int RunSelfTests() {
     TestUiLayout(t);
     TestQuotaLayout(t);
     TestDispLayout(t);
+    TestAgentPush(t);
     TestProviderOps(t);
     TestRegressions(t);
     TestEmbedRows(t);
@@ -3305,10 +4518,12 @@ int RunSelfTests() {
     TestSlotGeom(t);
     TestSlotText(t);
     TestSlotPalette(t);
+    TestSlotTextNoWrap(t);
     TestTypeRamp(t);
     TestHistorySampling(t);
     TestDepletionEstimate(t);
     TestTodaySpend(t);
+    TestDailyBalanceReport(t);
     TestHistoryJsonRoundtrip(t);
     TestIdentityKeyIsolation(t);
     TestMoveVisible(t);
@@ -3321,6 +4536,7 @@ int RunSelfTests() {
     TestAihotResetFeed(t);
     TestAihotAnnouncementNotifications(t);
     TestAihotPendingNotices(t);
+    TestProviderIcons(t);
     char buf[160];
     sprintf_s(buf, "---- 共 %d 项：通过 %d，失败 %d ----\n", t.pass + t.fail, t.pass,
               t.fail);

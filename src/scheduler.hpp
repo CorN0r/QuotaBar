@@ -109,6 +109,7 @@ public:
     void StartAihotMonitor(); // 标记已打开重置监控，提醒关闭时也为页面刷新
     const AihotResetFeeds& AihotFeeds() const { return aihot_feeds_; }
     int64_t NextDeadlineMs() const;      // 诊断用
+    bool UsingFallbackEndpoint(const std::string& account_id) const; // 诊断/自测用
 
 private:
     struct ProviderSched {
@@ -120,6 +121,8 @@ private:
         bool stopped = false;          // auth/protocol 错误停机（需用户干预）
         int64_t rate_limited_until_mono = 0;
         ResetPollState reset_poll{};   // 重置边界及时补查状态
+        bool use_fallback_endpoint = false; // 403 回退备用端点（OpenRouter /credits → /key）
+        int64_t fallback_cred_rev = 0;      // 绑定凭证版本，换 Key 后自动重试主端点
     };
     std::vector<ProviderSched> sched_; // 与 cfg.accounts 惰性同步（SyncAccounts）
     ISchedulerHost* host_ = nullptr;

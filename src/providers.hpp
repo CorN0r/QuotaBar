@@ -1,4 +1,4 @@
-// providers.hpp — 五个静态适配器（Kimi Code / DeepSeek / Codex / GLM / Antigravity）。不做动态插件加载。
+// providers.hpp — 六个静态适配器（Kimi Code / DeepSeek / Codex / GLM / Antigravity / OpenRouter）。不做动态插件加载。
 // 契约依据（设计文档 §2.1/§7/§8）：
 //  - Kimi:  GET https://api.kimi.com/coding/v1/usages （kimi-cli 提交 86f136422a0aae6b217ea49e7ea1d2e8a1defcd2）
 //  - DeepSeek: GET https://api.deepseek.com/user/balance （官方公开文档）
@@ -21,6 +21,12 @@
 //    3p-5h/3p-weekly（Claude&GPT 组）;**组内 weekly 在前**,不可按数组序;未动过的桶（剩余 1.0）
 //    无 resetTime;额度耗尽时 remainingFraction 为 proto3 零值被整个省略。
 //    社区另报道的直连路线（daily-cloudcode-pa.googleapis.com,需 OAuth 令牌 + UA 版本门控）未采用。
+//  - OpenRouter: 双端点自动适配——优先 GET https://openrouter.ai/api/v1/credits（Management Key，
+//    返回账户总充值 total_credits 与累计消耗 total_usage，余量 = total_credits - total_usage）；
+//    普通推理 API Key 在 /credits 返回 403 时，调度器自动回退至 GET https://openrouter.ai/api/v1/key
+//    （按凭证版本记住，后续轮询直连 /key）：有预算上限（effective_budget / limit）时显示剩余预算（$），
+//    无上限时主显示已用金额（本月/累计）并在次级条展示周期消耗与 free_model_daily_requests 免费日额。
+//    契约=openrouter-credits-key@2026-12（官方 OpenAPI 规范锁定）。
 #pragma once
 #include "config.hpp" // AccountType（账户类型 → 适配器分派）
 #include "state.hpp"
@@ -36,12 +42,14 @@ inline constexpr const char* kProviderDeepSeek = "deepseek";
 inline constexpr const char* kProviderCodex = "codex";
 inline constexpr const char* kProviderGlm = "glm";
 inline constexpr const char* kProviderAntigravity = "antigravity";
+inline constexpr const char* kProviderOpenRouter = "openrouter";
 // 锁定的契约版本标识（写入快照；未来字段漂移时升级并重新验证）
 inline constexpr const char* kKimiContract = "kimi-usages@86f1364";
 inline constexpr const char* kDeepSeekContract = "deepseek-balance@docs-2026-09";
 inline constexpr const char* kCodexContract = "codex-wham@2026-09-05";
 inline constexpr const char* kGlmContract = "glm-quota-limit@2026-09-12";
 inline constexpr const char* kAntigravityContract = "antigravity-quota-summary@2026-11-27";
+inline constexpr const char* kOpenRouterContract = "openrouter-credits-key@2026-12";
 
 struct ProviderRequestSpec {
     std::string provider_id;
@@ -64,15 +72,20 @@ bool ProviderSingleCard(AccountType t);
 // 是否参与低额预警阈值（比例窗口类:Kimi/GLM/Antigravity）。codex 历史上不参与,只做重置
 // 检测——沿用现状,勿顺手"补全"。卡片阈值行、条上低额变色与阈值通知共用此判定。
 bool ProviderAlertCapable(AccountType t);
+// 是否为金额/余额类账户（DeepSeek / OpenRouter）：主数值走 MoneyBalance、趋势走余额曲线、
+// 预警走金额阈值（DeepSeek=CNY ¥，OpenRouter=USD $）。
+bool ProviderIsMoneyAccount(AccountType t);
+// 金额类账户默认币种符号（"¥" / "$"）；非金额类返回空串
+const wchar_t* ProviderCurrencySymbol(AccountType t);
 
 // ---- 账户类型辅助（类型 → 平台 id/徽章/控制台；providers.cpp 实现） ----
-const char* ProviderIdOf(AccountType t);        // "kimi"/"codex"/"glm"/"deepseek"
-wchar_t ProviderBadgeOf(AccountType t);         // K/C/G/D（品牌徽章字母）
+const char* ProviderIdOf(AccountType t);        // "kimi"/"codex"/"glm"/"deepseek"/"antigravity"/"openrouter"
+wchar_t ProviderBadgeOf(AccountType t);         // K/C/G/D/A/O（品牌徽章字母）
 const char* ProviderConsoleUrl(AccountType t);  // 控制台 URL（ASCII）
 const char* ProviderDefaultAlias(AccountType t); // 默认别名（UTF-8）
-bool ProviderUsesApiKey(AccountType t);         // false=codex（免密直连 auth.json）
+bool ProviderUsesApiKey(AccountType t);         // false=codex/antigravity（免密直连）
 // 剪贴板/粘贴 API Key 智能识别平台（纯函数，selftest 覆盖）：
-//   sk-kimi-... → Kimi；<id>.<secret>（智谱点分隔格式）→ GLM；其余 sk-... → DeepSeek。
+//   sk-kimi-... → Kimi；sk-or-... → OpenRouter；<id>.<secret>（智谱点分隔格式）→ GLM；其余 sk-... → DeepSeek。
 std::optional<AccountType> GuessProviderFromKey(std::string_view key);
 
 // local_base = 本机 hub 类 provider 的现场基址（"http://127.0.0.1:<port>",随 hub 重启变化,
@@ -82,6 +95,8 @@ ProviderRequestSpec BuildDeepSeekRequest(const std::string& local_base);
 ProviderRequestSpec BuildCodexRequest(const std::string& local_base);
 ProviderRequestSpec BuildGlmRequest(const std::string& local_base);
 ProviderRequestSpec BuildAntigravityRequest(const std::string& local_base);
+ProviderRequestSpec BuildOpenRouterRequest(const std::string& local_base);         // /api/v1/credits（Management Key）
+ProviderRequestSpec BuildOpenRouterKeyRequest(const std::string& local_base);      // /api/v1/key（普通 API Key 回退）
 
 // 合成假数据（测试模式），显式标注 test_mode 由调用方处理
 ProviderSnapshot MakeKimiTestSnapshot(int64_t now_utc);
@@ -89,6 +104,7 @@ ProviderSnapshot MakeDeepSeekTestSnapshot(int64_t now_utc);
 ProviderSnapshot MakeCodexTestSnapshot(int64_t now_utc);
 ProviderSnapshot MakeGlmTestSnapshot(int64_t now_utc);
 ProviderSnapshot MakeAntigravityTestSnapshot(int64_t now_utc);
+ProviderSnapshot MakeOpenRouterTestSnapshot(int64_t now_utc);
 
 // 解析失败的性质（ok=false 时有意义）。结构问题沿用 protocol_error；Server* 是「HTTP 200 但
 // 信封是业务失败」——服务端把错误包在 200 里（GLM 监控端点的约定），调度器据此选停机或退避。
@@ -115,6 +131,7 @@ ParseResult ParseDeepSeekResponse(const std::string& body, int64_t now_utc, int6
 ParseResult ParseCodexResponse(const std::string& body, int64_t now_utc, int64_t now_mono);
 ParseResult ParseGlmResponse(const std::string& body, int64_t now_utc, int64_t now_mono);
 ParseResult ParseAntigravityResponse(const std::string& body, int64_t now_utc, int64_t now_mono);
+ParseResult ParseOpenRouterResponse(const std::string& body, int64_t now_utc, int64_t now_mono);
 
 // ---- 适配器分派表（2026-09-18 收敛）----
 // "类型 → 平台行为 + 视觉身份"的唯一真值：providers 的辅助 switch、scheduler 的
@@ -138,6 +155,9 @@ struct ProviderOps {
     const wchar_t* type_tag;   // 卡头类型章文案（中文宽字面）
     bool local_hub;            // true=本机 hub 数据源（antigravity）：端口/令牌随 hub 启停变化,
                                // 缺源与瞬态失败按短周期重探、401 不停机（scheduler 消费）
+    // 可选 403 回退端点（OpenRouter：主端点 /api/v1/credits 需 Management Key，普通 Key 返回 403 时
+    // 自动切至 /api/v1/key 并按 cred_rev 记住，后续轮询不再发 403）。其余平台为 nullptr。
+    ProviderRequestSpec (*build_fallback_request)(const std::string& local_base);
 };
 // 按账户类型取表项；未列类型回落 Kimi（与旧 switch 的 default 同语义）
 const ProviderOps& ProviderOpsOf(AccountType t);

@@ -19,10 +19,24 @@ struct HitW {
 // 轨道退化（宽 ≤ 内缩）返回 vmin。越界 x 钳到端点。
 int SliderValueFrom(const RECT& rc, int vmin, int vmax, int x, int dpi);
 
-// 卡片拖拽排序落位点（F3）：按其余卡片中线判定插入槽（同行内再按水平中线分左右）。
-// cards=卡片矩形（客户区物理像素，与 ComputeQuota 同口径），from_vis=拖动源可见序；
-// 拖到内容区空白=移到末位（自然推出）；非法源序返回 -1。
-int ComputeDragTarget(POINT pt, int from_vis, const std::vector<RECT>& cards);
+// 拖拽预览排序（F3）：把原有序 [0..count-1] 中的 from 移至 target 位，返回各槽位对应的原序。
+// 与 MoveVisibleInVector 逐位同构：order[slot] = 原可见序。
+std::vector<int> BuildDragOrder(int count, int from, int target);
+
+// 网格卡片拖拽目标槽位（F3 动态卡片重排）：
+//  - card_center：悬浮拖拽卡的中心点（与 slots 同坐标系，支持文档坐标防滚屏偏移）
+//  - slots：起拖时快照的固定槽位矩形（单列或双列网格，避免高度变化引起往返抖动）
+//  - current_target：当前目标槽位（用于在卡片间隙 gutter 内做滞回防抖）
+// 落入某槽位即选该槽；位于相邻槽间隙保当前槽；双列奇数卡拖到右下空位归入末槽；
+// 越出网格上下界按就近列归入首/末行。空列表返回 -1。
+int ComputeGridDragSlot(POINT card_center, int current_target, const std::vector<RECT>& slots);
+
+// 临界阻尼弹簧解析步进（无条件稳定，不随 dt 抖动/发散，无过冲、支持速度连续与中途打断）。
+// response_sec 为响应时间（秒，越小越跟手）；dt_sec 为步进时间（秒）。
+void StepSpring(float& pos, float& vel, float target, float response_sec, float dt_sec);
+
+// 边界橡皮筋阻尼（超出边界后渐进减速，避免生硬撞墙）。
+float RubberBand(float overshoot, float dimension, float coeff = 0.35f);
 
 // 命中测试核心（tray_ui::HitAt 的无全局版）：
 //  - 命中列表顺序即优先级：先注册者胜（重叠区域由注册次序决定）

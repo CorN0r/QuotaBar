@@ -16,14 +16,13 @@ FlyoutLayout ComputeFlyoutLayout(const FlyoutIn& in, int dpi, int& scroll_out) {
     const int pad = LS(12);
     L.win_w = W;
 
-    // ---- 固定顶栏（44 DIP） ----
+    // ---- 固定顶栏（44 DIP：仅保留「立即刷新」与「完整工作台」） ----
     const int head_h = LS(kFlyoutHeadDip);
     L.header = RECT{0, 0, W, head_h};
     const int bsz = LS(28);
     const int by = (head_h - bsz) / 2;
     L.btn_studio = RC(W - pad - bsz, by, bsz, bsz);
-    L.btn_pause = RC(L.btn_studio.left - LS(4) - bsz, by, bsz, bsz);
-    L.btn_refresh = RC(L.btn_pause.left - LS(4) - bsz, by, bsz, bsz);
+    L.btn_refresh = RC(L.btn_studio.left - LS(4) - bsz, by, bsz, bsz);
 
     int y = head_h + LS(8);
 
@@ -62,34 +61,34 @@ FlyoutLayout ComputeFlyoutLayout(const FlyoutIn& in, int dpi, int& scroll_out) {
         L.rows.resize(in.rows.size());
         for (size_t i = 0; i < in.rows.size(); ++i) {
             const FlyoutRowIn& ri = in.rows[i];
-            int iy = cy + LS(34);
+            int iy = cy + LS(44); // 10 顶边距 + 26 图标/标题行 + 8 光晕呼吸间隙
             FlyoutRowR rr{};
             if (ri.has_runway) {
-                rr.runway = RECT{pad + LS(48), iy, W - pad - LS(10), iy + LS(20)};
-                iy += LS(20);
+                rr.runway = RECT{pad + LS(10), iy, W - pad - LS(10), iy + LS(24)};
+                iy += LS(24);
             }
             if (ri.has_reset) {
-                if (ri.has_runway) iy += LS(2);
-                rr.reset_row = RECT{pad + LS(48), iy, W - pad - LS(10), iy + LS(18)};
-                iy += LS(18);
+                if (ri.has_runway) iy += LS(4);
+                rr.reset_row = RECT{pad + LS(10), iy, W - pad - LS(10), iy + LS(16)};
+                iy += LS(16);
             }
             if (ri.has_sub_pool) {
-                iy += ri.has_reset ? LS(4) : LS(6);
-                rr.sub_pool = RECT{pad + LS(10), iy, W - pad - LS(10), iy + LS(20)};
-                iy += LS(20) + LS(6);
+                iy += (ri.has_runway || ri.has_reset) ? LS(8) : LS(4);
+                rr.sub_pool = RECT{pad + LS(10), iy, W - pad - LS(10), iy + LS(22)};
+                iy += LS(22) + LS(8);
             } else {
-                iy += ri.has_reset ? LS(6) : LS(8);
+                iy += LS(10);
             }
-            const int rh = std::max(LS(62), iy - cy);
+            const int rh = std::max(LS(56), iy - cy);
             RECT r{pad, cy, W - pad, cy + rh};
             rr.row = r;
-            rr.pin_btn = RC(r.right - LS(8) - LS(24), r.top + LS(8), LS(24), LS(24));
+            rr.pin_btn = RC(r.left + LS(112), r.top + LS(11), LS(22), LS(22));
             L.rows[i] = rr;
-            cy += rh + LS(6);
+            cy += rh + LS(8);
         }
         if (in.paused_count > 0) {
-            L.paused_row = RECT{pad, cy, W - pad, cy + LS(28)};
-            cy += LS(28) + LS(6);
+            L.paused_row = RECT{pad, cy, W - pad, cy + LS(30)};
+            cy += LS(30) + LS(8);
         }
     }
 
@@ -118,11 +117,12 @@ FlyoutLayout ComputeFlyoutLayout(const FlyoutIn& in, int dpi, int& scroll_out) {
     }
     shift(L.paused_row);
 
-    // ---- 固定底栏（38 DIP） ----
+    // ---- 固定底栏（38 DIP：左=同步状态兼暂停开关，右=+添加 + 紧凑外观图标键） ----
     L.footer = RECT{0, L.win_h - foot_h, W, L.win_h};
     const int fby = L.footer.top + (foot_h - LS(26)) / 2;
-    L.btn_settings = RC(W - pad - LS(68), fby, LS(68), LS(26));
-    L.btn_add = RC(L.btn_settings.left - LS(6) - LS(68), fby, LS(68), LS(26));
+    L.btn_settings = RC(W - pad - LS(28), fby, LS(28), LS(26));
+    L.btn_add = RC(L.btn_settings.left - LS(6) - LS(64), fby, LS(64), LS(26));
+    L.btn_pause = RECT{LS(8), fby, L.btn_add.left - LS(8), fby + LS(26)};
     return L;
 }
 

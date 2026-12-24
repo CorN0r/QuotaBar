@@ -64,6 +64,15 @@ struct DispLayout {
     RECT row_notify{}, notify_toggle{};
     RECT thr_k{}, thr_k_dec{}, thr_k_val{}, thr_k_inc{};
     RECT thr_d{}, thr_d_dec{}, thr_d_val{}, thr_d_inc{};
+    // ---- 3b: 手机推送（经 Hermes 发到手机 IM）----
+    bool agent_opts_visible = false;        // 推送开启时展开「推送目标 / 推送级别 / 余额每日日报」与状态行
+    bool daily_report_opts_visible = false; // 余额每日日报开启时展开「每日发送时间」步进
+    RECT row_agent{}, agent_test_btn{}, agent_toggle{};
+    RECT row_agent_target{}, agent_target_dec{}, agent_target_val{}, agent_target_inc{};
+    RECT row_agent_prio{}, agent_prio_seg{};
+    RECT row_daily_report{}, daily_report_send_btn{}, daily_report_toggle{};
+    RECT row_daily_hour{}, daily_hour_dec{}, daily_hour_val{}, daily_hour_inc{};
+    RECT agent_hint{};           // 状态行（上次推送结果 / 正在发送 / 引导文案）
 
     // ---- 4: 启动与数据 ----
     RECT row_auto{}, auto_toggle{};
@@ -78,6 +87,8 @@ struct DispPageIn {
     DisplayMode mode = DisplayMode::Embed;
     bool notify_enabled = false;
     bool reset_reminder = true;
+    bool agent_enabled = false;        // 手机推送开关（展开推送目标步进、日报开关与状态行）
+    bool daily_report_enabled = false; // 余额每日日报开关（展开每日发送时间步进）
     bool snap = false;
     bool embed_brand_icons = false;
     bool adv_open = false;        // P2：高级外观微调展开态（默认折叠）

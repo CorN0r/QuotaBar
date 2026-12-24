@@ -2,8 +2,8 @@
 // 标题栏、窗口与托盘共用资源 102；源图位于 assets/branding。
 #include <winver.h>
 
-#define APP_VER_F 1,4,0,0
-#define APP_VER_S "1.4.0.0"
+#define APP_VER_F 1,5,0,0
+#define APP_VER_S "1.5.0.0"
 #define IDI_QUOTABAR 102
 
 IDI_QUOTABAR ICON "quota_bar.ico"
@@ -14,6 +14,7 @@ PVID_CODEX    RCDATA "provider\\codex.png"
 PVID_GLM      RCDATA "provider\\glm.png"
 PVID_DEEPSEEK RCDATA "provider\\deepseek.png"
 PVID_ANTIGRAVITY RCDATA "provider\\antigravity.png"
+PVID_OPENROUTER  RCDATA "provider\\openrouter.png"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION APP_VER_F

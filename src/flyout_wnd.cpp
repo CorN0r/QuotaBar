@@ -25,6 +25,8 @@ namespace {
 constexpr wchar_t kFlyoutClass[] = L"QuotaBarFlyoutWnd";
 constexpr int kEditFlyoutKey = 4101;
 constexpr UINT_PTR kTimerFlyoutEcho = 11;
+constexpr UINT_PTR kTimerFlyoutAnim = 12;
+constexpr UINT kFlyoutAnimMs = 33; // ~30fps，仅浮层可见期间运行，收起立即销毁
 
 enum {
     kFNone = 0,
@@ -61,6 +63,7 @@ bool FlyoutWnd::Init(HINSTANCE hinst, HWND msg_wnd, App* app) {
 }
 
 void FlyoutWnd::Shutdown() {
+    StopAnimTimer();
     DestroyBannerEdit();
     if (edit_font_) {
         DeleteObject(edit_font_);
@@ -198,10 +201,12 @@ void FlyoutWnd::SyncLayoutAndPos(bool reposition) {
     for (const auto& c : cards_) {
         ui::FlyoutRowIn ri;
         ri.has_sub_pool = !c.sub_pools.empty();
+        const HeroWindowPick hp = PickHeroWindows(c);
         const bool has_err = c.status_tone == DetailTone::Bad || c.status_tone == DetailTone::Warn;
-        ri.has_runway = has_err || c.runway.verdict != RunwayVerdict::None ||
-                        !c.spend_text.empty() || c.rows.empty();
-        ri.has_reset = !FormatFlyoutResetText(c).empty();
+        ri.has_runway = hp.hero >= 0 || has_err || !c.spend_text.empty() || c.rows.empty() ||
+                        (c.status_tone == DetailTone::Muted && !c.status_text.empty());
+        // 百分比类主光柱已内嵌倒计时，不再另起冗长第三行
+        ri.has_reset = !ri.has_runway && !FormatFlyoutResetText(c).empty();
         in.rows.push_back(ri);
     }
     layout_ = ui::ComputeFlyoutLayout(in, dpi_, scroll_);
@@ -237,20 +242,34 @@ void FlyoutWnd::Toggle(const RECT& anchor_rc) {
     ShowAt(anchor_rc);
 }
 
+void FlyoutWnd::StartAnimTimer() {
+    if (!hwnd_ || anim_timer_on_ || !theme::AnimationsEnabled()) return;
+    if (anim_start_mono_ == 0) anim_start_mono_ = NowMono();
+    if (SetTimer(hwnd_, kTimerFlyoutAnim, kFlyoutAnimMs, nullptr)) anim_timer_on_ = true;
+}
+
+void FlyoutWnd::StopAnimTimer() {
+    if (hwnd_ && anim_timer_on_) KillTimer(hwnd_, kTimerFlyoutAnim);
+    anim_timer_on_ = false;
+}
+
 void FlyoutWnd::ShowAt(const RECT& anchor_rc) {
     if (!app_) return;
     last_anchor_ = anchor_rc;
     scroll_ = 0;
     hover_ = -1;
     pressed_ = -1;
+    cursor_pt_ = {-1000, -1000};
     EnsureWindow();
     if (!hwnd_) return;
     theme::ApplyUiThemeToWindow(hwnd_);
     SyncLayoutAndPos(true);
+    anim_start_mono_ = NowMono();
     const bool anim = theme::AnimationsEnabled() &&
                       AnimateWindow(hwnd_, 110, AW_BLEND);
     if (!anim) ShowWindow(hwnd_, SW_SHOW);
     SetForegroundWindow(hwnd_);
+    StartAnimTimer();
     InvalidateRect(hwnd_, nullptr, FALSE);
     Log::WriteF(LogLevel::Info, "flyout", "show %dx%d dpi=%d cards=%d", layout_.win_w,
                 layout_.win_h, dpi_, (int)cards_.size());
@@ -260,10 +279,12 @@ void FlyoutWnd::Hide() {
     if (!hwnd_ || hiding_) return;
     if (!IsWindowVisible(hwnd_)) return;
     hiding_ = true;
+    StopAnimTimer();
     DestroyBannerEdit();
     last_hide_mono_ = NowMono();
     hover_ = -1;
     pressed_ = -1;
+    cursor_pt_ = {-1000, -1000};
     if (theme::AnimationsEnabled())
         AnimateWindow(hwnd_, 90, AW_BLEND | AW_HIDE);
     else
@@ -457,11 +478,18 @@ void FlyoutWnd::Paint(HDC hdc) {
     SetIconsDpi(dpi_);
 
     HDC m = mem_dc_;
+    const bool dark = theme::UiIsDark();
+    const COLORREF win_bg = dark ? RGB(0x0D, 0x10, 0x16) : theme::kSbg;
+    const COLORREF bar_bg = dark ? RGB(0x11, 0x15, 0x1D) : theme::kSSurfLow;
+    const COLORREF div_col = dark ? RGB(0x22, 0x28, 0x36) : theme::kSCardBorder;
+    const bool anim_on = theme::AnimationsEnabled();
+    const double now_sec = anim_start_mono_ > 0 ? (double)(NowMono() - anim_start_mono_) / 1000.0 : 0.0;
+
     RECT full{0, 0, W, H};
-    SetDCBrushColor(m, theme::kSbg);
+    SetDCBrushColor(m, win_bg);
     FillRect(m, &full, (HBRUSH)GetStockObject(DC_BRUSH));
     // 外框细描边（深浅主题均清晰分层）
-    StrokeRr(m, RECT{0, 0, W - 1, H - 1}, 10, theme::kSCardBorder, 220, 1.0f);
+    StrokeRr(m, RECT{0, 0, W - 1, H - 1}, 12, div_col, 230, 1.0f);
 
     hits_.clear();
     auto add_hit = [&](const RECT& rc, int id, const RECT* clip = nullptr) {
@@ -474,76 +502,111 @@ void FlyoutWnd::Paint(HDC hdc) {
         }
     };
     auto draw_ic_btn = [&](const RECT& rc, int ic, COLORREF fg, int id, COLORREF hbg, COLORREF hfg,
-                           int idip = 15, const RECT* clip = nullptr) {
+                           int idip = 15, const RECT* clip = nullptr, int base_alpha = 255) {
         const bool hov = hover_ == id, dwn = pressed_ == id;
-        if (dwn) FillRr(m, rc, 6, Blend(hbg, theme::kSSurfLow2, 220));
-        else if (hov) FillRr(m, rc, 6, hbg);
-        RECT ib{ (rc.left + rc.right - LS(idip)) / 2, (rc.top + rc.bottom - LS(idip)) / 2,
-                 (rc.left + rc.right + LS(idip)) / 2, (rc.top + rc.bottom + LS(idip)) / 2 };
-        Icon(m, ic, ib, (hov || dwn) ? hfg : fg, 255);
+        if (dwn) FillRr(m, rc, 7, Blend(hbg, theme::kSSurfLow2, 220));
+        else if (hov) FillRr(m, rc, 7, hbg);
+        const int a = (hov || dwn) ? 255 : base_alpha;
+        if (a > 0) {
+            RECT ib{(rc.left + rc.right - LS(idip)) / 2, (rc.top + rc.bottom - LS(idip)) / 2,
+                    (rc.left + rc.right + LS(idip)) / 2, (rc.top + rc.bottom + LS(idip)) / 2};
+            Icon(m, ic, ib, (hov || dwn) ? hfg : fg, a);
+        }
         add_hit(rc, id, clip);
     };
     auto draw_pill_btn = [&](const RECT& rc, const wchar_t* label, int ic, bool primary, int id,
                              const RECT* clip = nullptr) {
         const bool hov = hover_ == id, dwn = pressed_ == id;
         COLORREF bg = primary
-                          ? (dwn ? Blend(theme::kSPrimCont, theme::kSbg, 45)
+                          ? (dwn ? Blend(theme::kSPrimCont, win_bg, 45)
                                  : (hov ? Blend(theme::kSPrimCont, theme::kSOnSurf, 45)
                                         : theme::kSPrimCont))
                           : (dwn ? theme::kSSurfHigh2
-                                 : (hov ? theme::kSSurfHigh : theme::kSSurf));
-        COLORREF fg = primary ? theme::kSOnPrimCont : theme::kSOnSurfVar;
-        FillRr(m, rc, 7, bg);
-        if (!primary) StrokeRr(m, rc, 7, theme::kSCardBorder, 190, 1.0f);
-        int tx = rc.left + LS(8);
-        if (ic != IcNone) {
-            int cy = (rc.top + rc.bottom) / 2;
-            Icon(m, ic, RECT{tx, cy - LS(6), tx + LS(12), cy + LS(6)}, fg, 255, 1.5f);
-            tx += LS(16);
+                                 : (hov ? theme::kSSurfHigh
+                                        : (dark ? RGB(0x1B, 0x20, 0x2C) : theme::kSSurf)));
+        COLORREF fg = primary ? theme::kSOnPrimCont : theme::kSOnSurf;
+        FillRr(m, rc, 13, bg);
+        if (!primary) StrokeRr(m, rc, 13, div_col, 210, 1.0f);
+        const int cy = (rc.top + rc.bottom) / 2;
+        if (label && *label) {
+            int tx = rc.left + LS(9);
+            if (ic != IcNone) {
+                Icon(m, ic, RECT{tx, cy - LS(6), tx + LS(12), cy + LS(6)}, fg, 235, 1.5f);
+                tx += LS(15);
+            }
+            Txt(m, RECT{tx, rc.top, rc.right - LS(7), rc.bottom}, label, theme::TypeSize::Mini,
+                primary, fg, ic == IcNone ? 1 : 0, 1);
+        } else if (ic != IcNone) {
+            Icon(m, ic, RECT{(rc.left + rc.right - LS(13)) / 2, cy - LS(6),
+                             (rc.left + rc.right + LS(13)) / 2, cy + LS(7)},
+                 hov ? theme::kSOnSurf : theme::kSOnSurfVar, 255, 1.5f);
         }
-        Txt(m, RECT{tx, rc.top, rc.right - LS(6), rc.bottom}, label, theme::TypeSize::Mini,
-            primary, fg, ic == IcNone ? 1 : 0, 1);
         add_hit(rc, id, clip);
     };
 
     const auto& L = layout_;
 
-    // ---- 1. 固定顶栏 ----
+    // ---- 1. 固定顶栏（品牌字标 + 诚实状态汇总 + 刷新 / 工作台） ----
     {
-        SetDCBrushColor(m, theme::kSSurfLow);
+        SetDCBrushColor(m, bar_bg);
         FillRect(m, &L.header, (HBRUSH)GetStockObject(DC_BRUSH));
-        HLinePx(m, 0, W, L.header.bottom - 1, theme::kSCardBorder);
+        HLinePx(m, 0, W, L.header.bottom - 1, div_col);
         RECT logo{LS(12), (L.header.bottom - LS(20)) / 2, LS(32), (L.header.bottom + LS(20)) / 2};
         DrawLogo(m, logo);
-        Txt(m, RECT{logo.right + LS(8), 0, LS(120), L.header.bottom}, L"QuotaBar",
-            theme::TypeSize::Cap, true, theme::kSOnSurf, 0, 1, theme::kFontMono);
+        const SIZE title_sz = Measure(m, L"QuotaBar", theme::TypeSize::Body, true, theme::kSOnSurf);
+        const int title_l = logo.right + LS(8);
+        const int title_r = title_l + (int)title_sz.cx + LS(4);
+        Txt(m, RECT{title_l, 0, title_r, L.header.bottom}, L"QuotaBar",
+            theme::TypeSize::Body, true, theme::kSOnSurf, 0, 1);
 
-        // 顶栏状态点 + 紧凑结论
-        int err_n = 0, warn_n = 0;
+        int err_n = 0, bad_n = 0, warn_n = 0;
         for (const auto& c : cards_) {
-            if (c.status_tone == DetailTone::Bad || c.status_tone == DetailTone::Warn) ++err_n;
-            if (c.runway.verdict == RunwayVerdict::WillDeplete ||
-                c.runway.verdict == RunwayVerdict::Tight)
+            if (c.status_tone == DetailTone::Bad) {
+                ++err_n;
+                continue;
+            }
+            if (c.status_tone == DetailTone::Warn) {
                 ++warn_n;
+                continue;
+            }
+            const HeroWindowPick hp = PickHeroWindows(c);
+            if (hp.hero >= 0) {
+                const DetailTone gt = EvalWindowGlowTone(c.rows[hp.hero], c);
+                if (gt == DetailTone::Bad) ++bad_n;
+                else if (gt == DetailTone::Warn) ++warn_n;
+            }
         }
         const bool paused = app_->Cfg().query.pause;
+        const COLORREF ok_col = dark ? RGB(75, 247, 212) : theme::kSSecondary;
         COLORREF sc = paused ? theme::kSTertiary
-                             : (err_n > 0 ? theme::kSError
-                                          : (warn_n > 0 ? theme::kSTertiary : theme::kSSecondary));
-        std::wstring stx = paused ? L"已暂停"
-                                  : (err_n > 0 ? std::to_wstring(err_n) + L" 异常"
-                                               : (warn_n > 0 ? std::to_wstring(warn_n) + L" 紧绷"
-                                                             : (cards_.empty() ? L"待接入"
-                                                                               : L"全部稳妥")));
-        Dot(m, LS(118), L.header.bottom / 2, 6, sc);
-        Txt(m, RECT{LS(126), 0, L.btn_refresh.left - LS(6), L.header.bottom}, stx.c_str(),
+                             : ((err_n + bad_n) > 0 ? theme::kSError
+                                                    : (warn_n > 0 ? theme::kSTertiary : ok_col));
+        std::wstring stx;
+        if (paused) {
+            stx = L"同步已暂停";
+        } else if (err_n > 0) {
+            stx = std::to_wstring(err_n) + L" 异常";
+        } else if (bad_n > 0 && warn_n > 0) {
+            stx = std::to_wstring(bad_n) + L" 预警 · " + std::to_wstring(warn_n) + L" 偏快";
+        } else if (bad_n > 0) {
+            stx = std::to_wstring(bad_n) + L" 预警";
+        } else if (warn_n > 0) {
+            stx = std::to_wstring(warn_n) + L" 偏快";
+        } else if (cards_.empty()) {
+            stx = L"待接入";
+        } else {
+            stx = std::to_wstring(cards_.size()) + L" 项稳妥";
+        }
+        const int dot_x = title_r + LS(8);
+        const int dot_y = L.header.bottom / 2;
+        if (dark) Dot(m, dot_x, dot_y, 12, sc, 48); // 柔和状态微光
+        Dot(m, dot_x, dot_y, 6, sc, 255);
+        Txt(m, RECT{dot_x + LS(8), 0, L.btn_refresh.left - LS(6), L.header.bottom}, stx.c_str(),
             theme::TypeSize::Mini, true, sc, 0, 1);
 
         draw_ic_btn(L.btn_refresh, IcSync, theme::kSOnSurfVar, kFRefresh, theme::kSSurfHigh,
                     theme::kSOnSurf, 14);
-        draw_ic_btn(L.btn_pause, IcPause, paused ? theme::kSTertiary : theme::kSOnSurfVar, kFPause,
-                    theme::kSSurfHigh, paused ? theme::kSTertiary : theme::kSOnSurf, 14);
-        draw_ic_btn(L.btn_studio, IcExternal, theme::kSOnSurfVar, kFOpenStudio, theme::kSSurfHigh,
+        draw_ic_btn(L.btn_studio, IcStudio, theme::kSOnSurfVar, kFOpenStudio, theme::kSSurfHigh,
                     theme::kSOnSurf, 14);
     }
 
@@ -576,12 +639,16 @@ void FlyoutWnd::Paint(HDC hdc) {
         }
     }
 
+    // 悬停在光柱上时记录悬浮节奏气泡（在列表裁剪外绘制，避免首卡顶部被裁）
+    bool has_hover_tip = false;
+    RECT hover_tip_anchor{};
+    std::wstring hover_tip_text;
+
     // ---- 3. 滚动账户快览列表 ----
     SaveDC(m);
     IntersectClipRect(m, L.list_vp.left, L.list_vp.top, L.list_vp.right, L.list_vp.bottom);
     if (cards_.empty() && L.empty_box.bottom > L.empty_box.top) {
-        FillRr(m, L.empty_box, 12, theme::kSSurf);
-        StrokeRr(m, L.empty_box, 12, theme::kSCardBorder, 180, 1.0f);
+        DrawObsidianCard(m, L.empty_box, LS(13), dark, false, 0, false, cursor_pt_);
         Txt(m, RECT{L.empty_box.left + LS(12), L.empty_box.top + LS(16),
                     L.empty_box.right - LS(12), L.empty_box.top + LS(38)},
             L"尚未接入任何 AI 账户", theme::TypeSize::Body, true, theme::kSOnSurf, 1, 1);
@@ -597,206 +664,340 @@ void FlyoutWnd::Paint(HDC hdc) {
             const ui::FlyoutRowR& rr = L.rows[i];
             if (rr.row.bottom < L.list_vp.top || rr.row.top > L.list_vp.bottom) continue;
             const int base = kFRowBase + (int)i * kFRowStride;
-            const bool rhot = hover_ == base + kFRowBody || hover_ == base + kFRowPin;
-            FillRr(m, rr.row, 11, rhot ? theme::kSSurfHigh : theme::kSSurf);
-            StrokeRr(m, rr.row, 11,
-                     rhot ? Blend(theme::kSCardBorder, theme::kSOnSurf, 40) : theme::kSCardBorder,
-                     190, 1.0f);
+            const bool rhot = hover_ == base + kFRowBody || hover_ == base + kFRowPin ||
+                              PtInRect(&rr.row, cursor_pt_);
 
-            // 徽章（28×28）
-            RECT badge{rr.row.left + LS(10), rr.row.top + LS(10), rr.row.left + LS(38),
-                       rr.row.top + LS(38)};
-            COLORREF bbg, bbr, bfg;
-            BrandLook(c.badge, bbg, bbr, bfg);
-            FillRr(m, badge, 7, bbg);
-            StrokeRr(m, badge, 7, bbr, 160, 1.0f);
             AccountType atype = AccountType::Kimi;
             for (const auto& st : accs)
                 if (st.cfg.id == c.account_id) { atype = st.cfg.type; break; }
-            if (app_->Cfg().display.embed_brand_icons && ProviderIconReady(atype)) {
-                const int ins = LS(4);
-                DrawProviderIcon(m, atype,
-                                 RECT{badge.left + ins, badge.top + ins, badge.right - ins,
-                                      badge.bottom - ins});
-            } else {
-                wchar_t ch[2]{c.badge, 0};
-                Txt(m, badge, ch, theme::TypeSize::Body, true, bfg, 1, 1);
-            }
 
-            // Pin 快捷按钮（先注册命中，优先于整行点击）
-            const bool pinned = c.scope == AccountScope::Pinned;
-            draw_ic_btn(rr.pin_btn, pinned ? IcPin : IcMonitor,
-                        pinned ? theme::kSPrimary : theme::kSOutline, base + kFRowPin,
-                        theme::kSSurfHigh2, theme::kSOnSurf, 13, &L.list_vp);
+            const HeroWindowPick hp = PickHeroWindows(c);
+            const bool row_err =
+                c.status_tone == DetailTone::Bad || c.status_tone == DetailTone::Warn;
+            DetailTone hero_tone = DetailTone::Ok;
+            if (hp.hero >= 0) hero_tone = EvalWindowGlowTone(c.rows[hp.hero], c);
+            else if (row_err) hero_tone = c.status_tone;
+            else if (c.status_tone == DetailTone::Muted) hero_tone = DetailTone::Muted;
 
-            // 主值拼装（如 "5h 72% · 7d 84%" 或 "¥21.85"）
-            std::wstring val_str;
-            DetailTone val_tone = DetailTone::Ok;
-            if (!c.rows.empty()) {
-                if (c.badge == L'D') {
-                    val_str = c.rows[0].value_text;
-                    val_tone = c.rows[0].tone == DetailTone::Neutral ? DetailTone::Ok
-                                                                     : c.rows[0].tone;
-                } else {
-                    const size_t n = std::min<size_t>(c.rows.size(), 2);
-                    for (size_t k = 0; k < n; ++k) {
-                        if (k) val_str += L" · ";
-                        val_str += c.rows[k].label + L" " + c.rows[k].value_text;
-                        if (c.rows[k].tone == DetailTone::Bad) val_tone = DetailTone::Bad;
-                        else if (c.rows[k].tone == DetailTone::Warn && val_tone != DetailTone::Bad)
-                            val_tone = DetailTone::Warn;
-                    }
+            const bool has_alert_tint = (hero_tone == DetailTone::Bad || hero_tone == DetailTone::Warn);
+            const COLORREF tint_col = GlowAccentColor(hero_tone);
+
+            // 卡片哑光玻璃底 + 鼠标追光 + 异常轻染边框
+            DrawObsidianCard(m, rr.row, LS(13), dark, rhot, tint_col, has_alert_tint, cursor_pt_);
+
+            // ---- 卡头行（top + 9 .. top + 35）：统一图标 + 标题 + 静默图钉 | 右侧告警/伴随胶囊 ----
+            const int hdr_t = rr.row.top + LS(9);
+            const int hdr_b = rr.row.top + LS(35);
+            RECT badge{rr.row.left + LS(10), hdr_t, rr.row.left + LS(36), hdr_t + LS(26)};
+            DrawUnifiedProviderBadge(m, badge, atype, c.badge,
+                                     app_->Cfg().display.embed_brand_icons, dpi_);
+
+            // 右侧元素先测量，严格对齐到 rr.runway.right（即 rr.row.right - LS(10)）
+            int right_edge = rr.row.right - LS(10);
+            const int pill_t = hdr_t + LS(3);
+            const int pill_b = hdr_t + LS(23);
+
+            // 1) 右端伴随胶囊（次周期如 "5h 100% · 4h58m"；金额类展示余额；无行展示状态）
+            std::wstring comp_str;
+            COLORREF comp_fg = theme::kSOnSurfVar;
+            bool comp_is_bold = false;
+            if (hp.comp >= 0) {
+                const DetailWindowRow& cw = c.rows[hp.comp];
+                comp_str = cw.label + L" " + cw.value_text;
+                const std::wstring comp_rst = FormatCompanionReset(cw);
+                if (!comp_rst.empty()) comp_str += L" · " + comp_rst;
+                const DetailTone ct = EvalWindowGlowTone(cw, c);
+                if (ct == DetailTone::Bad || ct == DetailTone::Warn) {
+                    comp_fg = GlowAccentColor(ct);
+                    comp_is_bold = true;
                 }
-            } else {
-                val_str = c.status_text;
-                if (val_str == L"凭证失效/权限不足") val_str = L"密钥失效";
-                else if (val_str == L"接口不支持或已变化") val_str = L"接口变化";
-                else if (val_str == L"查询受限") val_str = L"限频中";
-                val_tone = c.status_tone;
+            } else if (hp.hero < 0 && !c.rows.empty()) {
+                if (c.rows[0].reset_text == L"本月已用")
+                    comp_str = L"月用 " + c.rows[0].value_text;
+                else if (c.rows[0].reset_text == L"累计已用")
+                    comp_str = L"已用 " + c.rows[0].value_text;
+                else
+                    comp_str = c.rows[0].value_text;
+                comp_fg = c.rows[0].tone == DetailTone::Neutral ? theme::kSOnSurf
+                                                                : ToneColor(c.rows[0].tone);
+                comp_is_bold = true;
+            } else if (hp.hero < 0 && c.rows.empty() && !c.status_text.empty()) {
+                comp_str = c.status_text;
+                if (comp_str == L"凭证失效/权限不足") comp_str = L"密钥失效";
+                else if (comp_str == L"接口不支持或已变化") comp_str = L"接口变化";
+                else if (comp_str == L"查询受限") comp_str = L"限频中";
+                comp_fg = ToneColor(c.status_tone);
+                comp_is_bold = true;
             }
-            const COLORREF vc =
-                val_tone == DetailTone::Ok ? theme::kSOnSurf : ToneColor(val_tone);
-            const wchar_t* vface = IsAsciiText(val_str) ? theme::kFontMono : nullptr;
-            const int vr = rr.pin_btn.left - LS(6);
-            SIZE vs = Measure(m, val_str.c_str(), theme::TypeSize::Cap, true, vc, vface);
-            const int vx = std::max((int)(badge.right + LS(68)), vr - (int)vs.cx - LS(4));
-            Txt(m, RECT{badge.right + LS(10), rr.row.top + LS(8), vx - LS(6), rr.row.top + LS(28)},
-                c.title.c_str(), theme::TypeSize::Body, true, theme::kSOnSurf, 0, 1);
-            Txt(m, RECT{vx, rr.row.top + LS(8), vr, rr.row.top + LS(28)}, val_str.c_str(),
-                theme::TypeSize::Cap, true, vc, 2, 1, vface);
+            if (!comp_str.empty()) {
+                const int cw = MeasureMixedMono(m, comp_str, theme::TypeSize::Mini, comp_is_bold) +
+                               LS(16);
+                const int max_cw = std::max(LS(64), (int)(rr.row.right - badge.right - LS(96)));
+                const int pill_w = std::min(cw, max_cw);
+                RECT cpr{right_edge - pill_w, pill_t, right_edge, pill_b};
+                FillRr(m, cpr, 10, dark ? RGB(0x23, 0x28, 0x34) : theme::kSInset);
+                StrokeRr(m, cpr, 10, div_col, dark ? 150 : 180, 1.0f);
+                DrawMixedMono(m, RECT{cpr.left + LS(8), cpr.top, cpr.right - LS(8), cpr.bottom},
+                              comp_str, theme::TypeSize::Mini, comp_is_bold, comp_fg, 1);
+                right_edge = cpr.left - LS(6);
+            }
 
-            // 第二行：异常状态优先显式提示（避免旧数据掩盖刷新超时/失败），正常态画续航赛跑条
+            // 2) 异常优先短胶囊（仅在偏快/耗尽/异常时浮现，健康态保持零噪音）
+            std::wstring alert_chip;
+            COLORREF alert_fg = theme::kSOnSurf;
+            if (hp.hero >= 0) {
+                const DetailWindowRow& hw = c.rows[hp.hero];
+                if (hero_tone == DetailTone::Bad) {
+                    alert_chip = hw.ring_percent <= 0.0f ? L"已耗尽" : L"预计耗尽";
+                    alert_fg = GlowAccentColor(DetailTone::Bad);
+                } else if (hero_tone == DetailTone::Warn) {
+                    alert_chip = hw.time_left_pct >= 0.0f ? L"节奏偏快" : L"余量偏紧";
+                    alert_fg = GlowAccentColor(DetailTone::Warn);
+                }
+            }
+            if (!alert_chip.empty()) {
+                const int aw =
+                    (int)Measure(m, alert_chip.c_str(), theme::TypeSize::Mini, true, alert_fg).cx +
+                    LS(14);
+                if (right_edge - aw > badge.right + LS(88)) {
+                    RECT ar{right_edge - aw, pill_t, right_edge, pill_b};
+                    FillRr(m, ar, 10, Blend(alert_fg, dark ? RGB(0x18, 0x1C, 0x26) : theme::kSSurf, 42));
+                    Txt(m, ar, alert_chip.c_str(), theme::TypeSize::Mini, true, alert_fg, 1, 1);
+                    right_edge = ar.left - LS(6);
+                }
+            }
+
+            // 3) 左侧标题 + Antigravity 主池标「Gemini」+ 静默悬停图钉
+            const int title_l = badge.right + LS(9);
+            const bool show_pool_tag = (atype == AccountType::Antigravity && !c.sub_pools.empty());
+            const int pin_sz = LS(20);
+            const int tag_w = show_pool_tag
+                                  ? ((int)Measure(m, L"Gemini", theme::TypeSize::Mini, false, 0).cx +
+                                     LS(12))
+                                  : 0;
+            const int title_nat = (int)Measure(m, c.title.c_str(), theme::TypeSize::Body, true,
+                                               theme::kSOnSurf)
+                                      .cx;
+            const int reserve_tail = (show_pool_tag ? tag_w + LS(6) : 0) + pin_sz + LS(6);
+            const int max_title_w = std::max(LS(36), right_edge - title_l - reserve_tail);
+            const int title_w = std::min(title_nat + LS(2), max_title_w);
+            Txt(m, RECT{title_l, hdr_t, title_l + title_w, hdr_b}, c.title.c_str(),
+                theme::TypeSize::Body, true, theme::kSOnSurf, 0, 1);
+            int cur_x = title_l + title_w + LS(5);
+
+            if (show_pool_tag && cur_x + tag_w <= right_edge - pin_sz - LS(2)) {
+                RECT tr{cur_x, hdr_t + LS(4), cur_x + tag_w, hdr_t + LS(22)};
+                FillRr(m, tr, 9, dark ? RGB(0x22, 0x27, 0x33) : theme::kSInset);
+                Txt(m, tr, L"Gemini", theme::TypeSize::Mini, false, theme::kSOutline, 1, 1);
+                cur_x = tr.right + LS(4);
+            }
+
+            // 静默图钉（平时低对比弱存在，悬停卡片才亮蓝，彻底不抢主视觉）
+            const bool pinned = c.scope == AccountScope::Pinned;
+            RECT pin_rc{cur_x, hdr_t + LS(3), std::min(right_edge, cur_x + pin_sz),
+                        hdr_t + LS(3) + pin_sz};
+            if (pin_rc.right - pin_rc.left >= LS(16)) {
+                const bool pin_hov = hover_ == base + kFRowPin;
+                const int pin_alpha =
+                    pin_hov ? 255 : (rhot ? (pinned ? 225 : 135) : (pinned ? 68 : 0));
+                const COLORREF pin_fg =
+                    (pinned && (rhot || pin_hov)) ? theme::kSPrimary : theme::kSOutline;
+                draw_ic_btn(pin_rc, pinned ? IcPin : IcMonitor, pin_fg, base + kFRowPin,
+                            theme::kSSurfHigh2, pinned ? theme::kSPrimary : theme::kSOnSurf, 12,
+                            &L.list_vp, pin_alpha);
+            }
+
+            // ---- 第二行：24 DIP 全宽体积发光主光柱（或异常/金额信息胶囊） ----
             if (rr.runway.bottom > rr.runway.top) {
-                const bool row_err =
-                    c.status_tone == DetailTone::Bad || c.status_tone == DetailTone::Warn;
-                if (row_err) {
+                if (hp.hero >= 0 && !(row_err && c.rows.empty())) {
+                    const DetailWindowRow& hw = c.rows[hp.hero];
+                    std::wstring left_t = hw.label + L" · " + hw.value_text;
+                    std::wstring right_t;
+                    if (row_err) {
+                        right_t = c.status_text;
+                    } else if (c.status_tone == DetailTone::Muted && !c.status_text.empty()) {
+                        right_t = c.status_text;
+                    } else {
+                        right_t = FormatPillResetShort(hw);
+                    }
+                    const double phase = now_sec + (double)i * 0.65;
+                    DrawLuminousPill(m, rr.row, rr.runway, hw.ring_percent, hw.time_left_pct,
+                                     hero_tone, left_t, right_t, phase, anim_on, dpi_);
+
+                    // 记录光柱悬停节奏解读气泡
+                    if (PtInRect(&rr.runway, cursor_pt_) && PtInRect(&L.list_vp, cursor_pt_) &&
+                        hw.time_left_pct >= 0.0f) {
+                        has_hover_tip = true;
+                        hover_tip_anchor = rr.runway;
+                        const int qp = (int)std::round(hw.ring_percent);
+                        const int tp = (int)std::round(hw.time_left_pct);
+                        const int delta = qp - tp;
+                        wchar_t tb[96];
+                        if (delta >= 0) {
+                            swprintf_s(tb, L"%ls · 余量 %d%% vs 剩余时间 %d%%（领先 +%d%%）",
+                                       hw.label.c_str(), qp, tp, delta);
+                        } else {
+                            swprintf_s(tb, L"%ls · 余量 %d%% vs 剩余时间 %d%%（落后 %d%%）",
+                                       hw.label.c_str(), qp, tp, delta);
+                        }
+                        hover_tip_text = tb;
+                    }
+                } else if (row_err) {
                     const COLORREF ec = ToneColor(c.status_tone);
+                    FillRr(m, rr.runway, 12, Blend(ec, dark ? RGB(0x16, 0x1A, 0x24) : theme::kSSurf, 34));
+                    StrokeRr(m, rr.runway, 12, ec, 95, 1.0f);
                     const int rcy = (rr.runway.top + rr.runway.bottom) / 2;
-                    Dot(m, rr.runway.left + LS(4), rcy, 5, ec);
+                    Dot(m, rr.runway.left + LS(11), rcy, 6, ec);
                     std::wstring msg = c.status_text;
                     if (!c.note.empty() && c.note != msg) {
                         if (!msg.empty()) msg += L" · ";
                         msg += c.note;
                     }
-                    Txt(m, RECT{rr.runway.left + LS(13), rr.runway.top, rr.runway.right,
+                    Txt(m, RECT{rr.runway.left + LS(20), rr.runway.top, rr.runway.right - LS(10),
                                 rr.runway.bottom},
                         msg.c_str(), theme::TypeSize::Mini, true, ec, 0, 1);
-                } else if (c.runway.verdict != RunwayVerdict::None) {
-                    const COLORREF rc2 = ToneColor(
-                        c.runway.tone == DetailTone::Neutral ? DetailTone::Info : c.runway.tone);
-                    const int rw_w = rr.runway.right - rr.runway.left;
-                    const int bw = std::max(LS(64), rw_w * 46 / 100);
-                    const int rcy = (rr.runway.top + rr.runway.bottom) / 2;
-                    RECT trk{rr.runway.left, rcy - LS(3), rr.runway.left + bw, rcy + LS(3)};
-                    FillRr(m, trk, 3, theme::kSGridLine);
-                    if (c.runway.remaining_pct > 0.0f) {
-                        int fw = (int)std::round(
-                            (double)bw * std::min(c.runway.remaining_pct, 100.0f) / 100.0);
-                        fw = std::max(fw, LS(4));
-                        FillRr(m, RECT{trk.left, trk.top, std::min<int>((int)trk.left + fw, (int)trk.right),
-                                       trk.bottom},
-                               3, rc2);
-                    }
-                    if (c.runway.time_left_pct >= 0.0f) {
-                        int tx = trk.left +
-                                 (int)std::round(
-                                     (double)bw * std::min(c.runway.time_left_pct, 100.0f) / 100.0);
-                        tx = std::min<int>(std::max<int>(tx, (int)trk.left + 1), (int)trk.right - 2);
-                        RECT tick{tx - 1, trk.top - LS(2), tx + 1, trk.bottom + LS(2)};
-                        SetDCBrushColor(m, theme::kSOnSurf);
-                        FillRect(m, &tick, (HBRUSH)GetStockObject(DC_BRUSH));
-                    }
-                    Txt(m, RECT{trk.right + LS(8), rr.runway.top, rr.runway.right, rr.runway.bottom},
-                        c.runway.summary.c_str(), theme::TypeSize::Mini, true, rc2, 2, 1);
                 } else {
-                    std::wstring sub = !c.spend_text.empty() ? c.spend_text
-                                                             : (!c.note.empty() ? c.note : c.subtitle);
-                    Txt(m, rr.runway, sub.c_str(), theme::TypeSize::Mini, false, theme::kSOutline,
-                        0, 1);
+                    FillRr(m, rr.runway, 12, dark ? RGB(0x1D, 0x22, 0x2F) : theme::kSInset);
+                    StrokeRr(m, rr.runway, 12, div_col, 150, 1.0f);
+                    std::wstring sub;
+                    if (!c.spend_text.empty()) sub = c.spend_text;
+                    else if (c.status_tone == DetailTone::Info && c.rows.empty())
+                        sub = L"正在获取最新配额…";
+                    else if (c.status_tone == DetailTone::Muted && !c.status_text.empty())
+                        sub = c.status_text;
+                    else
+                        sub = !c.note.empty() ? c.note : c.subtitle;
+                    DrawMixedMono(m, RECT{rr.runway.left + LS(10), rr.runway.top,
+                                          rr.runway.right - LS(10), rr.runway.bottom},
+                                  sub, theme::TypeSize::Mini, false, theme::kSOnSurfVar, 0);
                 }
             }
 
-            // 第三行：额度重置倒计时（如 "5h 剩余2小时15分重置 · 7d 剩余5天8小时重置"）
+            // 备用倒计时行（仅无主光柱时使用）
             if (rr.reset_row.bottom > rr.reset_row.top) {
                 const std::wstring reset_str = FormatFlyoutResetText(c);
                 if (!reset_str.empty()) {
-                    const int rcy = (rr.reset_row.top + rr.reset_row.bottom) / 2;
-                    const int isz = LS(11);
-                    RECT ib{rr.reset_row.left, rcy - isz / 2, rr.reset_row.left + isz,
-                            rcy - isz / 2 + isz};
-                    Icon(m, IcRestart, ib, theme::kSOutline, 220, 1.35f);
-                    Txt(m, RECT{ib.right + LS(5), rr.reset_row.top, rr.reset_row.right,
-                                rr.reset_row.bottom},
-                        reset_str.c_str(), theme::TypeSize::Mini, false, theme::kSOnSurfVar, 0, 1);
+                    DrawMixedMono(m, rr.reset_row, reset_str, theme::TypeSize::Mini, false,
+                                  theme::kSOutline, 0);
                 }
             }
 
-            // 第四行：次级池（Antigravity Claude/GPT、GLM 月度 MCP、DeepSeek 构成）
+            // 次级池内嵌条（Antigravity Claude / GPT、GLM 月度 MCP、DeepSeek 构成）
             if (rr.sub_pool.bottom > rr.sub_pool.top && !c.sub_pools.empty()) {
                 const DetailSubPool& sp = c.sub_pools[0];
-                FillRr(m, rr.sub_pool, 6, theme::kSInset);
-                const COLORREF spc =
-                    sp.tone == DetailTone::Neutral ? theme::kSOnSurfVar : ToneColor(sp.tone);
-                Dot(m, rr.sub_pool.left + LS(9), (rr.sub_pool.top + rr.sub_pool.bottom) / 2, 4,
-                    spc);
-                Txt(m, RECT{rr.sub_pool.left + LS(17), rr.sub_pool.top,
-                            rr.sub_pool.left + LS(112), rr.sub_pool.bottom},
+                FillRr(m, rr.sub_pool, 8, dark ? RGB(0x10, 0x14, 0x1D) : theme::kSInset);
+                StrokeRr(m, rr.sub_pool, 8, div_col, dark ? 110 : 140, 1.0f);
+                const COLORREF dot_c = sp.tone == DetailTone::Ok
+                                           ? (dark ? RGB(75, 247, 212) : theme::kSSecondary)
+                                           : (sp.tone == DetailTone::Neutral ? theme::kSOutline
+                                                                             : ToneColor(sp.tone));
+                const COLORREF sum_c = (sp.tone == DetailTone::Bad || sp.tone == DetailTone::Warn)
+                                           ? ToneColor(sp.tone)
+                                           : theme::kSOnSurfVar;
+                const int sp_cy = (rr.sub_pool.top + rr.sub_pool.bottom) / 2;
+                if (dark && sp.tone != DetailTone::Neutral)
+                    Dot(m, rr.sub_pool.left + LS(10), sp_cy, 9, dot_c, 50);
+                Dot(m, rr.sub_pool.left + LS(10), sp_cy, 5, dot_c);
+                Txt(m, RECT{rr.sub_pool.left + LS(19), rr.sub_pool.top,
+                            rr.sub_pool.left + LS(126), rr.sub_pool.bottom},
                     sp.name.c_str(), theme::TypeSize::Mini, true, theme::kSOnSurfVar, 0, 1);
-                Txt(m, RECT{rr.sub_pool.left + LS(114), rr.sub_pool.top,
-                            rr.sub_pool.right - LS(8), rr.sub_pool.bottom},
-                    sp.summary.c_str(), theme::TypeSize::Mini, true, spc, 2, 1,
-                    IsAsciiText(sp.summary) ? theme::kFontMono : nullptr);
+                DrawMixedMono(m, RECT{rr.sub_pool.left + LS(128), rr.sub_pool.top,
+                                      rr.sub_pool.right - LS(9), rr.sub_pool.bottom},
+                              sp.summary, theme::TypeSize::Mini, true, sum_c, 2);
             }
 
             add_hit(rr.row, base + kFRowBody, &L.list_vp);
         }
 
-        // 已暂停折叠提示行
+        // 已暂停折叠提示行（精简文案，去冗余「点击」）
         if (L.paused_row.bottom > L.paused_row.top) {
             int pn = 0;
             for (const auto& a : accs)
                 if (!a.cfg.enabled) ++pn;
-            wchar_t pb[64];
-            swprintf_s(pb, L"已暂停 %d 项监控 · 点击打开完整工作台管理 →", pn);
+            wchar_t pb[48];
+            swprintf_s(pb, L"%d 项监控已暂停", pn);
             const bool phot = hover_ == kFPausedRow;
-            FillRr(m, L.paused_row, 7, phot ? theme::kSSurfHigh : theme::kSSurfLow);
-            Txt(m, RECT{L.paused_row.left + LS(10), L.paused_row.top, L.paused_row.right - LS(10),
-                        L.paused_row.bottom},
-                pb, theme::TypeSize::Mini, false, phot ? theme::kSOnSurf : theme::kSOutline, 1, 1);
+            FillRr(m, L.paused_row, 9,
+                   phot ? theme::kSSurfHigh : (dark ? RGB(0x14, 0x18, 0x22) : theme::kSSurfLow));
+            StrokeRr(m, L.paused_row, 9, div_col, phot ? 200 : 120, 1.0f);
+            Txt(m, RECT{L.paused_row.left + LS(12), L.paused_row.top,
+                        L.paused_row.right - LS(64), L.paused_row.bottom},
+                pb, theme::TypeSize::Mini, false, theme::kSOutline, 0, 1);
+            Txt(m, RECT{L.paused_row.right - LS(64), L.paused_row.top,
+                        L.paused_row.right - LS(12), L.paused_row.bottom},
+                L"管理 →", theme::TypeSize::Mini, true,
+                phot ? theme::kSOnSurf : theme::kSOnSurfVar, 2, 1);
             add_hit(L.paused_row, kFPausedRow, &L.list_vp);
         }
     }
     RestoreDC(m, -1);
 
-    // ---- 4. 固定底栏（回显/同步时间 + 添加/外观） ----
+    // ---- 3b. 悬浮光柱节奏气泡（在列表裁剪之外渲染，永不被首卡裁断） ----
+    if (has_hover_tip && !hover_tip_text.empty()) {
+        const int tw = MeasureMixedMono(m, hover_tip_text, theme::TypeSize::Mini, false) + LS(18);
+        const int th = LS(22);
+        const int cx = (hover_tip_anchor.left + hover_tip_anchor.right) / 2;
+        const int tx = std::clamp(cx - tw / 2, LS(8), std::max(LS(8), W - tw - LS(8)));
+        int ty = hover_tip_anchor.top - th - LS(5);
+        if (ty < L.header.bottom + LS(2)) ty = hover_tip_anchor.bottom + LS(5);
+        RECT tip_rc{tx, ty, tx + tw, ty + th};
+        FillRr(m, tip_rc, 8, dark ? RGB(0x1E, 0x24, 0x33) : theme::kSSurf, 246);
+        StrokeRr(m, tip_rc, 8, div_col, 235, 1.0f);
+        DrawMixedMono(m, RECT{tip_rc.left + LS(9), tip_rc.top, tip_rc.right - LS(9), tip_rc.bottom},
+                      hover_tip_text, theme::TypeSize::Mini, false, theme::kSOnSurf, 1);
+    }
+
+    // ---- 4. 固定底栏（左=同步状态兼自动暂停开关，右=+添加 + 紧凑外观图标键） ----
     {
-        SetDCBrushColor(m, theme::kSSurfLow);
+        SetDCBrushColor(m, bar_bg);
         FillRect(m, &L.footer, (HBRUSH)GetStockObject(DC_BRUSH));
-        HLinePx(m, 0, W, L.footer.top, theme::kSCardBorder);
-        std::wstring left_t;
-        COLORREF left_c = theme::kSOutline;
-        if (!echo_text_.empty() && echo_until_ > NowMono()) {
-            left_t = echo_text_;
-            left_c = echo_kind_ == kEchoOk ? theme::kSSecondary
-                                           : (echo_kind_ == kEchoErr ? theme::kSError
-                                                                     : theme::kSPrimary);
-        } else {
-            int64_t latest = 0;
-            for (const auto& a : app_->Accounts())
-                if (a.cfg.enabled && a.snap.last_success_at_utc > latest)
-                    latest = a.snap.last_success_at_utc;
-            if (latest > 0) {
-                int64_t age = std::max<int64_t>(0, NowUnix() - latest);
-                if (age < 60) left_t = L"刚刚同步";
-                else left_t = Utf8ToWide(FormatRemainingZh(age, age < 3600)) + L"前同步";
-            } else {
-                left_t = app_->Cfg().query.hotkey_enabled ? L"快捷键 Alt+Q" : L"QuotaBar";
-            }
+        HLinePx(m, 0, W, L.footer.top, div_col);
+
+        const bool paused = app_->Cfg().query.pause;
+        const bool has_echo = !echo_text_.empty() && echo_until_ > NowMono();
+        const bool phov = hover_ == kFPause, pdwn = pressed_ == kFPause;
+        if (!has_echo) {
+            if (pdwn) FillRr(m, L.btn_pause, 7, theme::kSSurfHigh2);
+            else if (phov) FillRr(m, L.btn_pause, 7, theme::kSSurfHigh);
         }
-        Txt(m, RECT{LS(12), L.footer.top, L.btn_add.left - LS(8), L.footer.bottom},
-            left_t.c_str(), theme::TypeSize::Mini, false, left_c, 0, 1);
+        std::wstring left_t;
+        COLORREF left_c = paused ? theme::kSTertiary : theme::kSOutline;
+        if (has_echo) {
+            left_t = echo_text_;
+            left_c = echo_kind_ == kEchoOk
+                         ? (dark ? RGB(75, 247, 212) : theme::kSSecondary)
+                         : (echo_kind_ == kEchoErr ? theme::kSError : theme::kSPrimary);
+            Txt(m, RECT{LS(12), L.footer.top, L.btn_add.left - LS(8), L.footer.bottom},
+                left_t.c_str(), theme::TypeSize::Mini, true, left_c, 0, 1);
+        } else {
+            if (paused) {
+                left_t = L"自动同步已暂停";
+            } else {
+                int64_t latest = 0;
+                for (const auto& a : app_->Accounts())
+                    if (a.cfg.enabled && a.snap.last_success_at_utc > latest)
+                        latest = a.snap.last_success_at_utc;
+                if (latest > 0) {
+                    int64_t age = std::max<int64_t>(0, NowUnix() - latest);
+                    if (age < 60) left_t = L"刚刚同步";
+                    else left_t = Utf8ToWide(FormatRemainingZh(age, age < 3600)) + L"前同步";
+                } else {
+                    left_t = app_->Cfg().query.hotkey_enabled ? L"快捷键 Alt+Q" : L"QuotaBar";
+                }
+            }
+            const int pcy = (L.btn_pause.top + L.btn_pause.bottom) / 2;
+            const COLORREF ic_fg = (phov || pdwn) ? (paused ? theme::kSTertiary : theme::kSOnSurf)
+                                                  : left_c;
+            Icon(m, paused ? IcPlay : IcPause,
+                 RECT{L.btn_pause.left + LS(5), pcy - LS(6), L.btn_pause.left + LS(17), pcy + LS(6)},
+                 ic_fg, 235, 1.5f);
+            DrawMixedMono(m, RECT{L.btn_pause.left + LS(21), L.btn_pause.top,
+                                  L.btn_pause.right - LS(4), L.btn_pause.bottom},
+                          left_t, theme::TypeSize::Mini, paused, ic_fg, 0);
+            add_hit(L.btn_pause, kFPause);
+        }
         draw_pill_btn(L.btn_add, L"添加", IcPlus, false, kFAdd);
-        draw_pill_btn(L.btn_settings, L"外观", IcTune, false, kFSettings);
+        draw_pill_btn(L.btn_settings, nullptr, IcTune, false, kFSettings);
     }
 
     BitBlt(hdc, 0, 0, W, H, m, 0, 0, SRCCOPY);
@@ -834,9 +1035,11 @@ LRESULT FlyoutWnd::HandleMsg(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         case WM_MOUSEMOVE: {
             POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            const bool moved = pt.x != cursor_pt_.x || pt.y != cursor_pt_.y;
+            cursor_pt_ = pt;
             RECT empty{};
             int hv = ui::HitTestAt(hits_, pt, empty, empty, empty);
-            if (hv != hover_) {
+            if (hv != hover_ || (moved && !anim_timer_on_)) {
                 hover_ = hv;
                 InvalidateRect(h, nullptr, FALSE);
             }
@@ -849,7 +1052,8 @@ LRESULT FlyoutWnd::HandleMsg(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         case WM_MOUSELEAVE:
             tracked_ = false;
-            if (hover_ != -1) {
+            cursor_pt_ = {-1000, -1000};
+            if (hover_ != -1 || !anim_timer_on_) {
                 hover_ = -1;
                 InvalidateRect(h, nullptr, FALSE);
             }
@@ -908,8 +1112,14 @@ LRESULT FlyoutWnd::HandleMsg(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }
                 return 0;
             }
+            if (w == kTimerFlyoutAnim) {
+                if (IsWindowVisible(h) && !hiding_) InvalidateRect(h, nullptr, FALSE);
+                else StopAnimTimer();
+                return 0;
+            }
             break;
         case WM_DESTROY:
+            StopAnimTimer();
             ReleaseBuffer();
             return 0;
         default: break;
