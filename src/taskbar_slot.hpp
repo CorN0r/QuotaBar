@@ -88,6 +88,13 @@ void ComputeEmbedCols(const std::vector<float>& name_w, const std::vector<float>
 // P2 直操定位：由起点偏移 DIP 与水平像素位移反推新偏移（纯函数，钳制至 [-200, 200] DIP）
 int ComputeSlotDragOffsetDip(int start_offset_dip, int delta_px, int dpi);
 
+// 嵌入条文本格式（名称行/值行共用）：常规体、指定字号，创建后关闭自动换行。
+//  单行条永不换行——段文本按实测宽度 w 绘制时,布局框宽 =(px + w) - px(D2D DrawText 由
+//  矩形左右缘相减得出),float32 下可能短一个 ulp;默认的自动换行会据此在空格处断行,把末词
+//  折到两行窗口之外(2026-12-05 实测「5h 100%」只剩「5h」)。超宽只走 TruncateSlotSegs。
+HRESULT CreateSlotTextFormat(IDWriteFactory* dwf, const wchar_t* family, float font_px,
+                             IDWriteTextFormat** out);
+
 // ---------- 窗口对象（仅 UI 线程） ----------
 
 class TaskbarSlot {
@@ -107,7 +114,9 @@ public:
 
     // 数据/配置变化（app 仅在 Embed 模式调用；内部置 active 并尝试呈现）。
     // 两行布局条目：第一行 agent 名称、第二行额度（列对齐，见 BuildEmbedItems）。
-    void Update(const std::vector<EmbedRowItem>& items, const DisplayConfig& cfg);
+    // dark_text=true 表示浅色任务栏黑字模式（Codex 等单色原厂图标同步切换深墨色）。
+    void Update(const std::vector<EmbedRowItem>& items, const DisplayConfig& cfg,
+                bool dark_text = false);
     void OnTaskbarCreated();        // Explorer 重启：整窗重建（宿主销毁连带销毁子窗）
     void OnDisplayChange();         // WM_DISPLAYCHANGE：分辨率/DPI/任务栏跨屏恢复
     void Poll();                    // 1s 轮询（Embed 期由 app 定时器驱动）
@@ -154,10 +163,16 @@ private:
     void ReleaseAll();         // 释放全部（含设备）
     void EnterDegrade(SlotDegrade d); // 转移记录 + 日志 + 回调（每 episode 一次）
     void ClearDegrade();       // 恢复（日志 + 回调）
-    void HideWnd() { SetVisible(false); }
+    void HideWnd() { HideTip(); SetVisible(false); }
     void ApplyInteractivity(); // 按 cfg_.slot_interactive 动态切换穿透/可点态
+    int HitTestCol(int x_px) const;
+    void EnsureTipWindow();
+    void ShowTipForCol(int col);
+    void HideTip();
+    void PaintTip(HDC hdc);
 
     static LRESULT CALLBACK SlotProc(HWND h, UINT m, WPARAM w, LPARAM l);
+    static LRESULT CALLBACK TipProc(HWND h, UINT m, WPARAM w, LPARAM l);
 
     // 状态
     HINSTANCE inst_ = nullptr;
@@ -190,6 +205,11 @@ private:
     RECT start_cached_{};       // 对应矩形(句柄已亡时的兜底;零值=无缓存)
     bool hover_ = false;        // 光标悬停在嵌入条上（绘制微弱 Win11 胶囊背板）
     bool hover_tracked_ = false;
+    int hover_col_ = -1;        // 当前悬停列下标（用于按列弹出重置倒计时浮卡）
+    HWND tip_wnd_ = nullptr;    // 顶层无焦点悬停提示窗（绝不父化到 Shell_TrayWnd）
+    int tip_col_ = -1;
+    bool tip_visible_ = false;
+    bool dark_text_ = false;    // 浅色任务栏黑字态（单色图标与悬停胶囊同步适配）
     bool arrange_mode_ = false; // P2 原地拖动定位模式（蓝虚线框 + 左右拖拽）
     bool arrange_dragging_ = false;
     int drag_start_x_ = 0;

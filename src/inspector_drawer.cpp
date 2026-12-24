@@ -29,6 +29,10 @@ std::wstring HumanWindowTabLabel(AccountType type, const std::string& key,
         if (key == "ag_3p_5h") return L"Claude 5h";
         if (key == "ag_3p_week") return L"Claude 7d";
     }
+    if (type == AccountType::OpenRouter) {
+        if (key == "or_budget") return L"预算限额";
+        if (key == "or_free_day") return L"免费日额";
+    }
     if (key.find("5h") != std::string::npos || key.find("18000") != std::string::npos)
         return L"5h 窗口";
     if (key.find("week") != std::string::npos || key.find("7d") != std::string::npos)
@@ -45,6 +49,11 @@ int WindowOrderRank(AccountType type, const std::string& key) {
         if (key == "ag_3p_5h") return 2;
         if (key == "ag_3p_week") return 3;
         return 4;
+    }
+    if (type == AccountType::OpenRouter) {
+        if (key == "or_budget") return 0;
+        if (key == "or_free_day") return 1;
+        return 2;
     }
     if (key.find("5h") != std::string::npos || key.find("18000") != std::string::npos) return 0;
     if (key.find("week") != std::string::npos || key.find("7d") != std::string::npos) return 1;
@@ -64,32 +73,76 @@ TrendSeries ExtractTrendSeries(const UsageHistory& hist, const AccountConfig& ac
     const int64_t cutoff = now_utc - kSpanSec[out.active_span];
     const AccountHistory* ah = hist.Find(acc.id);
 
-    if (acc.type == AccountType::Deepseek) {
-        out.tabs.push_back({"balance", L"可用余额", false});
-        out.active_tab = 0;
-        out.is_percent = false;
-        out.unit = L"¥";
+    if (ProviderIsMoneyAccount(acc.type)) {
+        const MoneyBalance* mb = PrimaryBalance(snap.balances);
+        std::wstring bal_label = L"可用余额";
+        if (mb && mb->kind == "budget") bal_label = L"剩余预算";
+        else if (mb && mb->kind == "spend")
+            bal_label = !mb->spend_monthly_raw.empty() ? L"本月已用" : L"累计已用";
+        out.tabs.push_back({"balance", bal_label, false});
+        // OpenRouter 普通 Key 兼有预算比例/免费日额窗口时，支持在检查器中切换查看比例趋势
+        auto add_extra = [&](const std::string& key, const std::string& fb) {
+            if (key.empty()) return;
+            for (const auto& t : out.tabs)
+                if (t.key == key) return;
+            out.tabs.push_back({key, HumanWindowTabLabel(acc.type, key, fb), true});
+        };
+        for (const auto& w : snap.windows) add_extra(w.stable_key, w.label);
         if (ah) {
-            for (const auto& s : ah->balance.samples) {
-                if (s.t_utc < cutoff) continue;
-                char* end = nullptr;
-                double v = std::strtod(s.total_raw.c_str(), &end);
-                if (end && end != s.total_raw.c_str() && std::isfinite(v))
-                    out.points.push_back({s.t_utc, v});
-            }
+            for (const auto& wh : ah->windows) add_extra(wh.stable_key, wh.stable_key);
         }
-        if (!out.points.empty()) {
-            double mn = out.points[0].value, mx = out.points[0].value;
-            for (const auto& p : out.points) {
-                mn = std::min(mn, p.value);
-                mx = std::max(mx, p.value);
+        if ((int)out.tabs.size() > kInspMaxWins) out.tabs.resize(kInspMaxWins);
+        out.active_tab = std::min(std::max(want_tab, 0), (int)out.tabs.size() - 1);
+        if (out.active_tab == 0) {
+            out.is_percent = false;
+            std::string cur = (ah && !ah->balance.currency.empty())
+                                  ? ah->balance.currency
+                                  : (mb ? mb->currency : std::string());
+            if (cur == "USD") out.unit = L"$";
+            else if (cur == "CNY" || cur == "RMB") out.unit = L"¥";
+            else if (cur == "EUR") out.unit = L"€";
+            else {
+                const wchar_t* def_sym = ProviderCurrencySymbol(acc.type);
+                out.unit = (def_sym && *def_sym) ? std::wstring(def_sym) : L"¥";
             }
-            double pad = std::max((mx - mn) * 0.15, 0.5);
-            out.y_min = std::max(0.0, mn - pad);
-            out.y_max = mx + pad;
-        } else {
-            out.y_min = 0.0;
-            out.y_max = 100.0;
+            if (ah) {
+                for (const auto& s : ah->balance.samples) {
+                    if (s.t_utc < cutoff) continue;
+                    char* end = nullptr;
+                    double v = std::strtod(s.total_raw.c_str(), &end);
+                    if (end && end != s.total_raw.c_str() && std::isfinite(v))
+                        out.points.push_back({s.t_utc, v});
+                }
+            }
+            if (!out.points.empty()) {
+                double mn = out.points[0].value, mx = out.points[0].value;
+                for (const auto& p : out.points) {
+                    mn = std::min(mn, p.value);
+                    mx = std::max(mx, p.value);
+                }
+                double pad = std::max((mx - mn) * 0.15, 0.5);
+                out.y_min = std::max(0.0, mn - pad);
+                out.y_max = mx + pad;
+            } else {
+                out.y_min = 0.0;
+                out.y_max = 100.0;
+            }
+            return out;
+        }
+        out.is_percent = true;
+        out.unit = L"%";
+        out.y_min = 0.0;
+        out.y_max = 100.0;
+        const std::string& sel_key = out.tabs[out.active_tab].key;
+        if (ah) {
+            for (const auto& wh : ah->windows) {
+                if (wh.stable_key != sel_key) continue;
+                for (const auto& s : wh.samples) {
+                    if (s.t_utc < cutoff || s.pct < 0) continue;
+                    out.points.push_back({s.t_utc, (double)s.pct});
+                }
+                break;
+            }
         }
         return out;
     }
@@ -371,7 +424,8 @@ static void DrawInteractiveTrendChart(HDC hdc, const RECT& rc, const ui::TrendSe
         wchar_t tbuf[24], tip[64];
         fmt_time(ts.points[focus_i].t_utc, tbuf, 24);
         if (ts.is_percent) swprintf_s(tip, L"%s · %.0f%%", tbuf, ts.points[focus_i].value);
-        else swprintf_s(tip, L"%s · ¥%.2f", tbuf, ts.points[focus_i].value);
+        else swprintf_s(tip, L"%s · %ls%.2f", tbuf, ts.unit.empty() ? L"¥" : ts.unit.c_str(),
+                        ts.points[focus_i].value);
         SIZE sz = Measure(hdc, tip, theme::TypeSize::Mini, true, theme::kSOnSurf, theme::kFontMono);
         int bw = sz.cx + LS(14), bh = LS(20);
         int bx = (int)ex - bw / 2;
@@ -391,7 +445,7 @@ ui::InspectorLayout ComputeInspector(App* app, const RECT& drawer_rc) {
     if (st) {
         in.uses_api_key = ProviderUsesApiKey(st->cfg.type);
         in.alert_capable =
-            ProviderAlertCapable(st->cfg.type) || st->cfg.type == AccountType::Deepseek;
+            ProviderAlertCapable(st->cfg.type) || ProviderIsMoneyAccount(st->cfg.type);
         in.has_console_url = ProviderConsoleUrl(st->cfg.type) != nullptr;
         in.has_probe_msg = !g_insp.probe_msg.empty();
         g_insp.series = ui::ExtractTrendSeries(app->History(), st->cfg, st->snap, g_insp.win_tab,
@@ -428,21 +482,10 @@ void PaintInspectorDrawer(HDC m, App* app, const RECT& drawer_rc, HWND h) {
     // ---- 1. 固定顶栏 ----
     HLinePx(m, L.panel.left + 1, L.panel.right, L.header.bottom - 1, theme::kSBorderSoft);
     const wchar_t badge_ch = ProviderBadgeOf(st->cfg.type);
-    COLORREF bbg, bbr, bfg;
-    BrandLook(badge_ch, bbg, bbr, bfg);
     RECT badge{L.panel.left + LS(16), L.header.top + LS(10), L.panel.left + LS(48),
                L.header.top + LS(42)};
-    FillRr(m, badge, 8, bbg);
-    StrokeRr(m, badge, 8, bbr, 170, 1.0f);
-    if (app->Cfg().display.embed_brand_icons && ProviderIconReady(st->cfg.type)) {
-        const int ins = LS(4);
-        DrawProviderIcon(m, st->cfg.type,
-                         RECT{badge.left + ins, badge.top + ins, badge.right - ins,
-                              badge.bottom - ins});
-    } else {
-        wchar_t ch[2]{badge_ch, 0};
-        Txt(m, badge, ch, theme::TypeSize::Body, true, bfg, 1, 1);
-    }
+    DrawUnifiedProviderBadge(m, badge, st->cfg.type, badge_ch,
+                             app->Cfg().display.embed_brand_icons, g_layout_dpi);
     std::wstring title = Utf8ToWide(
         st->cfg.alias.empty() ? ProviderDefaultAlias(st->cfg.type) : st->cfg.alias);
     Txt(m, RECT{badge.right + LS(10), L.header.top + LS(8), L.btn_close.left - LS(8),
@@ -591,16 +634,18 @@ void PaintInspectorDrawer(HDC m, App* app, const RECT& drawer_rc, HWND h) {
             Txt(m, RECT{lx, L.alert_btn.top - LS(18), rx, L.alert_btn.top - LS(2)},
                 L"低额预警阈值（即选即存）", theme::TypeSize::Mini, false, theme::kSOutline, 0, 1);
             std::wstring lab;
-            if (st->cfg.type == AccountType::Deepseek) {
+            if (ProviderIsMoneyAccount(st->cfg.type)) {
+                const wchar_t* sym = ProviderCurrencySymbol(st->cfg.type);
                 if (st->cfg.alert_cny < 0.0 || st->cfg.alert_pct == 1) {
                     lab = L"已关闭预警";
                 } else if (st->cfg.alert_cny > 0.0) {
                     wchar_t b[32];
-                    swprintf_s(b, L"余额 ≤ ¥%.0f", st->cfg.alert_cny);
+                    swprintf_s(b, L"余额 ≤ %ls%.0f", sym, st->cfg.alert_cny);
                     lab = b;
                 } else {
                     wchar_t b[40];
-                    swprintf_s(b, L"继承全局（¥%.0f）", app->Cfg().notify.deepseek_threshold_cny);
+                    swprintf_s(b, L"继承全局（%ls%.0f）", sym,
+                               app->Cfg().notify.deepseek_threshold_cny);
                     lab = b;
                 }
             } else {

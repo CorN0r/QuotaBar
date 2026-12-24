@@ -518,17 +518,14 @@ void Overlay::PaintRings() {
             const Gdiplus::REAL bx = cx - b / 2.0f, by = (Gdiplus::REAL)test_h + (Gdiplus::REAL)stick - b / 2.0f;
             Gdiplus::GraphicsPath rrp;
             MakeRoundRect(rrp, bx, by, b, b, b / 3.2f);
-            Gdiplus::SolidBrush badge_br(Gac(it.accent, alpha));
-            g.FillPath(&badge_br, &rrp);
             Gdiplus::Pen outline(Gac(it.value_color, 110), 1.0f);
-            g.DrawPath(&outline, &rrp);
-            // 原厂图标模式：芯片内改绘厂商图标（随状态 alpha；未就绪回落字母）
+            // 原厂图标模式：透明底图形（Codex / Antigravity）统一垫中性深底内缩 14%，
+            // 既避免 Codex 绿底与 Antigravity 蓝底撞色，也使五家芯片视觉大小一致；
+            // 自带方芯片的厂商直接按圆角裁切满铺（去套娃）；未就绪回落品牌色字母。
             Gdiplus::Bitmap* pic = cfg_.embed_brand_icons
-                                       ? ProviderGpBitmap(it.type)
+                                       ? ProviderGpBitmap(it.type, /*on_dark=*/true)
                                        : nullptr;
             if (pic) {
-                const Gdiplus::REAL inset = b * 0.15f;
-                const Gdiplus::REAL side = b - inset * 2.0f;
                 const Gdiplus::REAL am = (Gdiplus::REAL)alpha / 255.0f;
                 Gdiplus::ColorMatrix amx{{
                     {1, 0, 0, 0, 0},
@@ -538,10 +535,27 @@ void Overlay::PaintRings() {
                 }};
                 Gdiplus::ImageAttributes ia;
                 ia.SetColorMatrix(&amx);
-                g.DrawImage(pic, Gdiplus::RectF(bx + inset, by + inset, side, side),
-                            0, 0, (Gdiplus::REAL)pic->GetWidth(),
-                            (Gdiplus::REAL)pic->GetHeight(), Gdiplus::UnitPixel, &ia);
+                if (ProviderIconIsGlyph(it.type)) {
+                    Gdiplus::SolidBrush chip_br(Gdiplus::Color((BYTE)alpha, 0x12, 0x16, 0x20));
+                    g.FillPath(&chip_br, &rrp);
+                    const Gdiplus::REAL inset = b * 0.14f;
+                    const Gdiplus::REAL side = b - inset * 2.0f;
+                    g.DrawImage(pic, Gdiplus::RectF(bx + inset, by + inset, side, side),
+                                0, 0, (Gdiplus::REAL)pic->GetWidth(),
+                                (Gdiplus::REAL)pic->GetHeight(), Gdiplus::UnitPixel, &ia);
+                } else {
+                    Gdiplus::GraphicsState st = g.Save();
+                    g.SetClip(&rrp, Gdiplus::CombineModeIntersect);
+                    g.DrawImage(pic, Gdiplus::RectF(bx, by, b, b),
+                                0, 0, (Gdiplus::REAL)pic->GetWidth(),
+                                (Gdiplus::REAL)pic->GetHeight(), Gdiplus::UnitPixel, &ia);
+                    g.Restore(st);
+                }
+                g.DrawPath(&outline, &rrp);
             } else {
+                Gdiplus::SolidBrush badge_br(Gac(it.accent, alpha));
+                g.FillPath(&badge_br, &rrp);
+                g.DrawPath(&outline, &rrp);
                 wchar_t letter[2] = {it.badge, 0};
                 Gdiplus::Font bfont(theme::UiFontFamily(), (Gdiplus::REAL)Scaled(11) * 72.0f / 96.0f,
                                     Gdiplus::FontStyleBold, Gdiplus::UnitPoint);

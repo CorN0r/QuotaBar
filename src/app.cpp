@@ -392,6 +392,12 @@ bool App::Init(HINSTANCE hinst) {
     }, [this]() { ConfirmAihotNotice(); });
     SyncGlobalHotkey();
 
+    // Agent 推送（经 `hermes send` 发到手机 IM）：默认关闭，打开后提醒触发点旁路转发
+    agent_ = std::make_unique<notify::AgentPusher>();
+    agent_->Init(hwnd_, kTimerAgentPoll);
+    app_start_mono_ = NowMono();
+    SetTimer(hwnd_, kTimerDailyReport, 60 * 1000, nullptr);
+
     // 网络监视失败静默降级：退避机制兜底（§9.1"没有通知时按退避调度"）
     net_ = std::make_unique<NetWatch>();
     if (!net_->Start(hwnd_)) {
@@ -474,6 +480,11 @@ LRESULT App::HandleMessage(UINT m, WPARAM w, LPARAM l) {
                 if (overlay_) overlay_->OnFullscreenCheck();
             } else if (id == kTimerSlotPoll) {
                 if (slot_) slot_->Poll();
+            } else if (id == kTimerAgentPoll) {
+                // Agent 推送子进程轮询：排水/查退出/超时（仅发送在途时由推送器自管起停）
+                if (agent_) agent_->Tick();
+            } else if (id == kTimerDailyReport) {
+                CheckDailyReport_();
             } else if (id == kExitDrainTimer) {
                 // 退出收尾：等待在途 HTTP 取消回调清空（Pump 负责释放事件体）
                 if (http_ && http_->Pending() && NowMono() < exit_deadline_mono_) {
@@ -561,7 +572,7 @@ LRESULT App::HandleMessage(UINT m, WPARAM w, LPARAM l) {
             if (!shutting_down_) BeginShutdown();
             return 0;
         case WM_ENDSESSION:
-            if (w) BeginShutdown();
+            if (w && !shutting_down_) BeginShutdown();
             return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
@@ -578,6 +589,8 @@ void App::BeginShutdown() {
     KillTimer(hwnd_, kTimerSched);
     KillTimer(hwnd_, kTimerFsCheck);
     KillTimer(hwnd_, kTimerSlotPoll);
+    KillTimer(hwnd_, kTimerDailyReport);
+    if (agent_) { agent_->Shutdown(); agent_.reset(); } // 终止在途的推送子进程
     if (fs_hook_) { UnhookWinEvent(fs_hook_); fs_hook_ = nullptr; }
     if (hotkey_registered_) {
         UnregisterHotKey(hwnd_, kHotkeyPeek);
@@ -696,6 +709,7 @@ void App::LoadStartupState() {
     if (!LoadCache(cache)) return;
     aihot_notified_ = std::move(cache.aihot_notified);
     aihot_pending_ = std::move(cache.aihot_pending);
+    daily_report_last_date_ = std::move(cache.daily_report_last_date);
     // 凭证版本匹配才采用缓存（跨账户隔离：换 Key 后旧数据不得出现）
     for (auto& cs : cache.items) {
         if (cs.account_id.empty()) continue;
@@ -704,7 +718,18 @@ void App::LoadStartupState() {
             if (st.snap.credential_revision == 0) break; // 未配置：不进旧缓存
             if (cs.credential_revision != st.cfg.cred_rev) break;
             if (cs.provider_id != ProviderIdOf(st.cfg.type)) break;
+            const FetchStatus initial_status = st.snap.status;
             st.snap = cs; // from_cache=true → 显示 †（§9.3）
+            // 本机 hub（antigravity）启动时若 hub 未运行：缓存里可能是上次退出前的 Ok，
+            // 立即对齐为 Unconfigured（「未运行」）或 Paused，避免开机头几秒误显「正常」绿灯，
+            // 同时保留 windows / last_success_at_utc 与 from_cache=true 供离线展示旧值
+            if (ProviderOpsOf(st.cfg.type).local_hub &&
+                initial_status == FetchStatus::Unconfigured) {
+                st.snap.status =
+                    cfg_.query.pause ? FetchStatus::Paused : FetchStatus::Unconfigured;
+                st.snap.http_status = 0;
+                st.snap.error_text.clear();
+            }
             break;
         }
     }
@@ -846,7 +871,10 @@ bool App::SetAccountScope(const std::string& id, AccountScope scope) {
     SyncCfgAccounts_();
     config_dirty_ = true;
     bool ok = SaveConfigIfDirty_();
-    if (was_enabled != st->cfg.enabled) sched_->OnSettingsChanged();
+    if (was_enabled != st->cfg.enabled) {
+        sched_->OnSettingsChanged();
+        UpdateAihotPopup();
+    }
     RefreshDisplay();
     return ok;
 }
@@ -858,7 +886,10 @@ bool App::SetAccountAlertPct(const std::string& id, int pct) {
     st->cfg.alert_pct = pct;
     // 换阈值即重置滞回：新阈值下允许立刻按新口径判断
     notify::AccountNotifyTrack* tr = FindTrack_(id);
-    if (tr) tr->below_fired = false;
+    if (tr) {
+        tr->below_fired = false;
+        for (auto& wt : tr->windows) wt.below_fired = false;
+    }
     SyncCfgAccounts_();
     config_dirty_ = true;
     bool ok = SaveConfigIfDirty_();
@@ -926,6 +957,7 @@ void App::OnSnapshotsChanged(bool cache_dirty) {
     RefreshDisplay();
     // 每次成功/失败也会更新托盘提示
     if (tray_) tray_->UpdateTip(TipText_());
+    if (cache_dirty) CheckDailyReport_();
 }
 
 // ---------- 用量历史（A 迭代 2026-09-15；codex 身份锚入盘 2026-09-22） ----------
@@ -933,7 +965,9 @@ void App::RecordHistoryNewData() {
     int64_t now_utc = NowUnix();
     bool any = false;
     for (auto& a : accounts_) {
-        if (a.snap.status != FetchStatus::Ok || a.snap.last_success_at_utc == 0) continue;
+        if (a.snap.status != FetchStatus::Ok || a.snap.from_cache ||
+            a.snap.last_success_at_utc == 0)
+            continue;
         // codex 身份锚：ChatGPT Account Id 哈希（读取 auth.json，与本次查询同一账户）。
         // 锚不上（auth_mode 非 chatgpt/缺 account_id）→ 不采样，沿用旧的保守口径；
         // 锚上但与已存键不同 → 整段清空重记（cred_rev 隔离的同口径延伸）。
@@ -1024,19 +1058,23 @@ notify::AccountNotifyTrack* App::FindTrack_(const std::string& id) {
 void App::SaveCacheNow(bool force) {
     if (!cache_dirty_ && !force) return;
     int64_t now = NowMono();
-    if (!force && now - last_cache_save_mono_ < 15 * 60 * 1000) return; // 合并 ≥15 分钟
+    if (!force && last_cache_save_mono_ > 0 && now - last_cache_save_mono_ < 15 * 60 * 1000)
+        return; // 首次立即落盘，此后合并 ≥15 分钟
     CacheData c;
     c.saved_at_utc = NowUnix();
     std::erase_if(aihot_notified_, [&](const auto& entry) { return entry.second <= c.saved_at_utc; });
     c.aihot_notified = aihot_notified_;
     c.aihot_pending = aihot_pending_;
-    // 未配置/无成功数据的快照不落盘（避免把"待配置"当缓存）；无 Key 类不入盘——本机
-    // 凭证源可能已换账户（codex 换 ChatGPT 账户、antigravity 换 Google 账户）,旧快照不得冒充
+    c.daily_report_last_date = daily_report_last_date_;
+    // 未配置/无成功数据的快照不落盘（避免把"待配置"当缓存）。Codex 不入盘（免密直连云端，
+    // 启动即可刷新且换 ChatGPT 账户时旧快照不得冒充）；Antigravity（local_hub）允许落盘——
+    // 电脑重启或关闭 Antigravity 后仍可显示上次额度并标 †（旧数据），启动 hub 后 ~60s 自动刷新。
     for (const auto& a : accounts_) {
-        if (!ProviderUsesApiKey(a.cfg.type)) continue;
+        if (!ProviderUsesApiKey(a.cfg.type) && !ProviderOpsOf(a.cfg.type).local_hub) continue;
         if (a.snap.last_success_at_utc > 0) c.items.push_back(a.snap);
     }
-    if (!c.items.empty() || !c.aihot_notified.empty() || !c.aihot_pending.empty() || cache_dirty_) {
+    if (!c.items.empty() || !c.aihot_notified.empty() || !c.aihot_pending.empty() ||
+        !c.daily_report_last_date.empty() || cache_dirty_) {
         if (SaveCache(c)) {
             cache_dirty_ = false;
             last_cache_save_mono_ = now;
@@ -1117,11 +1155,25 @@ void App::RefreshDisplay() {
             overlay_->Hide();
         }
         if (slot_) {
-            // 嵌入两行：第一行账户别名，第二行额度（列对齐）
+            // 嵌入两行：第一行账户别名，第二行额度（列对齐）；叠加待发生 AIHOT 平台重置预告
+            const int64_t now_u = NowUnix();
             std::vector<EmbedRowItem> rows =
-                BuildEmbedItems(live, opt, NowUnix(), NowMono(),
-                                cfg_.EffectiveIntervalSec());
-            slot_->Update(rows, cfg_.display);
+                BuildEmbedItems(live, opt, now_u, NowMono(), cfg_.EffectiveIntervalSec());
+            if (sched_) {
+                for (auto& r : rows) {
+                    if (auto ev = FindActiveAihotAnnouncement(sched_->AihotFeeds(), r.type, now_u)) {
+                        r.reset_soon = true;
+                        r.weekly_reset_soon = true;
+                        r.reset_badge = L"有重置预告";
+                        std::wstring line_s = L"AIHOT · " + Utf8ToWide(ev->label);
+                        if (!ev->time_text.empty())
+                            line_s += L"（" + Utf8ToWide(ev->time_text) + L"）";
+                        if (!r.reset_tip.empty()) r.reset_tip += L"\n";
+                        r.reset_tip += line_s;
+                    }
+                }
+            }
+            slot_->Update(rows, cfg_.display, opt.dark_text);
         }
         SetTimer(hwnd_, kTimerSlotPoll, 1000, nullptr); // 幂等：嵌入期常开
     } else if (cfg_.display.mode == DisplayMode::Rings) {
@@ -1222,16 +1274,23 @@ void App::CmdToggleDetail() {
 }
 void App::OnAihotMonitorChanged(const AihotResetSource& source, const AihotResetFeed& feed) {
     if (tray_ && tray_->page() == kPageResetMonitor) tray_->UpdateDetailText();
+    if (feed.status == AihotFetchStatus::Ready) RefreshDisplay();
     if (!cfg_.notify.aihot_reset_reminder || cfg_.query.pause ||
         feed.status != AihotFetchStatus::Ready || !feed.snapshot) return;
+
+    const auto active_views = AccountViews(true, false);
+    if (!ShouldNotifyAihotSource(source, active_views)) return;
 
     const auto announcements = TakeNewAihotAnnouncements(source, *feed.snapshot, aihot_notified_,
                                                          NowUnix());
     if (announcements.empty()) return;
+    const std::string quota_hint = FormatAihotAccountQuotaHint(source, active_views);
     for (const auto& event : announcements) {
-        auto notice = MakeAihotPendingNotice(source, event);
+        auto notice = MakeAihotPendingNotice(source, event, quota_hint);
         if (std::any_of(aihot_pending_.begin(), aihot_pending_.end(),
                         [&](const AihotPendingNotice& old) { return old.key == notice.key; })) continue;
+        AgentNotify_(Utf8ToWide(notice.title).c_str(), Utf8ToWide(notice.body),
+                     /*high_priority=*/true);
         aihot_pending_.push_back(std::move(notice));
     }
     cache_dirty_ = true;
@@ -1241,13 +1300,38 @@ void App::OnAihotMonitorChanged(const AihotResetSource& source, const AihotReset
 
 void App::UpdateAihotPopup() {
     if (!aihot_popup_) return;
-    if (!cfg_.notify.aihot_reset_reminder || aihot_pending_.empty()) {
+    if (!cfg_.notify.aihot_reset_reminder) {
         aihot_popup_->Hide();
     } else {
-        aihot_popup_->SetPendingCount(aihot_pending_.size());
-        if (!aihot_popup_->IsVisible()) {
-            const auto& next = aihot_pending_.front();
-            aihot_popup_->Show(Utf8ToWide(next.title), Utf8ToWide(next.body), false, true);
+        // 过滤掉未启用或未添加平台的旧待确认预告（如旧缓存中的 Claude / Grok Bot）
+        const auto active_views = AccountViews(true, false);
+        auto notice_active = [&](const AihotPendingNotice& n) {
+            const size_t slash = n.key.find('/');
+            const std::string_view slug =
+                slash == std::string::npos ? std::string_view(n.key)
+                                           : std::string_view(n.key).substr(0, slash);
+            for (const auto& src : kAihotResetSources) {
+                if (slug == src.slug) return ShouldNotifyAihotSource(src, active_views);
+            }
+            return false;
+        };
+        const size_t before = aihot_pending_.size();
+        aihot_pending_.erase(
+            std::remove_if(aihot_pending_.begin(), aihot_pending_.end(),
+                           [&](const AihotPendingNotice& n) { return !notice_active(n); }),
+            aihot_pending_.end());
+        if (aihot_pending_.size() != before) {
+            cache_dirty_ = true;
+            SaveCacheNow(false);
+        }
+        if (aihot_pending_.empty()) {
+            aihot_popup_->Hide();
+        } else {
+            aihot_popup_->SetPendingCount(aihot_pending_.size());
+            if (!aihot_popup_->IsVisible()) {
+                const auto& next = aihot_pending_.front();
+                aihot_popup_->Show(Utf8ToWide(next.title), Utf8ToWide(next.body), false, true);
+            }
         }
     }
     if (reset_popup_) {
@@ -1301,9 +1385,13 @@ bool App::TestAccountKey(AccountType type, const std::string& key, ProbeFn cb) {
     req.account_id = "__probe__";
     req.auth_header = req.spec.auth_bearer ? ("Bearer " + k) : k;
     probe_type_ = type;
+    probe_key_ = k;
+    probe_used_fallback_ = false;
     probe_cb_ = std::move(cb);
     probe_req_id_ = http_->Start(std::move(req));
     if (probe_req_id_ <= 0) {
+        probe_key_.clear();
+        probe_used_fallback_ = false;
         auto fn = std::move(probe_cb_);
         probe_cb_ = nullptr;
         if (fn) fn(false, L"探活请求启动失败");
@@ -1315,6 +1403,21 @@ bool App::TestAccountKey(AccountType type, const std::string& key, ProbeFn cb) {
 void App::OnProbeResponse_(HttpResponse&& r) {
     if (r.cancelled || (probe_req_id_ > 0 && r.request_id != probe_req_id_)) return;
     probe_req_id_ = 0;
+    const ProviderOps& ops = ProviderOpsOf(probe_type_);
+    // OpenRouter 主端点（/api/v1/credits）对普通 API Key 返回 403：探活同步自动回退至 /api/v1/key
+    if (!r.network_error && r.http_status == 403 && !probe_used_fallback_ &&
+        ops.build_fallback_request && http_ && !probe_key_.empty()) {
+        ProviderRequest req;
+        req.spec = ops.build_fallback_request({});
+        req.provider_id = ops.id;
+        req.account_id = "__probe__";
+        req.auth_header = req.spec.auth_bearer ? ("Bearer " + probe_key_) : probe_key_;
+        probe_used_fallback_ = true;
+        probe_req_id_ = http_->Start(std::move(req));
+        if (probe_req_id_ > 0) return;
+    }
+    probe_key_.clear();
+    probe_used_fallback_ = false;
     auto cb = std::move(probe_cb_);
     probe_cb_ = nullptr;
     if (!cb) return;
@@ -1336,7 +1439,6 @@ void App::OnProbeResponse_(HttpResponse&& r) {
         cb(false, b);
         return;
     }
-    const ProviderOps& ops = ProviderOpsOf(probe_type_);
     ParseResult pr = ops.parse(r.body, NowUnix(), NowMono());
     if (!pr.ok) {
         cb(false, pr.error.empty() ? L"响应结构无法识别" : Utf8ToWide(pr.error));
@@ -1344,9 +1446,18 @@ void App::OnProbeResponse_(HttpResponse&& r) {
     }
     std::wstring summary = L"连接正常";
     if (!pr.balances.empty()) {
-        if (const MoneyBalance* mb = PrimaryBalance(pr.balances))
-            summary += L" · 余额 " + Utf8ToWide(mb->currency == "CNY" ? ("¥" + mb->total_raw)
-                                                                     : (mb->currency + " " + mb->total_raw));
+        if (const MoneyBalance* mb = PrimaryBalance(pr.balances)) {
+            Decimal dec = ParseDecimal(mb->total_raw);
+            std::wstring money = dec.valid ? Utf8ToWide(FormatMoney(dec, mb->currency))
+                                           : Utf8ToWide(mb->currency + " " + mb->total_raw);
+            if (mb->kind == "spend") {
+                summary += (!mb->spend_monthly_raw.empty() ? L" · 本月已用 " : L" · 已用 ") + money;
+            } else if (mb->kind == "budget") {
+                summary += L" · 剩余预算 " + money;
+            } else {
+                summary += L" · 余额 " + money;
+            }
+        }
     } else if (!pr.windows.empty()) {
         for (const auto& w : pr.windows) {
             if (w.remaining_percent >= 0) {
@@ -1426,6 +1537,197 @@ std::wstring App::CmdTestResetNotify() {
                     : L"系统通知未启用，已回落托盘气泡（可切换「独立弹窗」绕过系统勿扰）";
 }
 
+// ---------- Agent 推送（经 Hermes 发到手机 IM） ----------
+void App::AgentNotify_(const wchar_t* title, const std::wstring& body, bool high_priority) {
+    if (!agent_ || !notify::ShouldForwardAgentAlert(cfg_.notify, high_priority)) return;
+    agent_->Enqueue(notify::BuildAgentMessage(title, body), Utf8ToWide(cfg_.notify.hermes_exe),
+                    cfg_.notify.agent_target, [this](const notify::AgentSendOutcome& r) {
+                        OnAgentPushDone_(r, AgentPushKind::Alert);
+                    });
+}
+
+void App::OnAgentPushDone_(const notify::AgentSendOutcome& r, AgentPushKind kind) {
+    // 界面上只放得下一行：已知故障显示中文处置办法，其余显示报错原文（原文无论哪种都进日志）
+    const std::wstring why = r.hint.empty() ? r.detail : r.hint;
+    agent_status_.has_result = true;
+    agent_status_.ok = r.ok;
+    agent_status_.detail = why;
+    agent_status_.at_unix = NowUnix();
+    // 日志只记结果与原因（单行、限长），不记消息正文
+    Log::WriteF(r.ok ? LogLevel::Info : LogLevel::Warn, "agent", "push %s",
+                notify::AgentOutcomeLogLine(r).c_str());
+    if (!tray_) return;
+    tray_->UpdateDetailText(); // 设置页状态行
+    if (kind == AgentPushKind::Test) {
+        tray_->ShowEcho(r.ok ? kEchoOk : kEchoErr,
+                        (r.ok ? std::wstring(L"测试消息已发送，请查看手机")
+                              : L"测试消息发送失败：" + why)
+                            .c_str());
+        return;
+    }
+    if (kind == AgentPushKind::DailyManual) {
+        tray_->ShowEcho(r.ok ? kEchoOk : kEchoErr,
+                        (r.ok ? std::wstring(L"昨日余额日报已发送，请查看手机")
+                              : L"余额日报发送失败：" + why)
+                            .c_str());
+        return;
+    }
+    if (r.ok) {
+        agent_fail_echoed_.clear();
+        return;
+    }
+    // 普通提醒/自动日报推送失败：同一原因 1 小时内只打扰一次（否则每条提醒都弹一个失败气泡）
+    const int64_t now = NowMono();
+    if (agent_fail_echoed_ == why && now - agent_fail_echo_mono_ < 3600 * 1000) return;
+    agent_fail_echoed_ = why;
+    agent_fail_echo_mono_ = now;
+    const wchar_t* prefix = (kind == AgentPushKind::DailyAuto) ? L"余额日报推送失败："
+                                                               : L"手机推送失败：";
+    tray_->ShowEcho(kEchoErr, (std::wstring(prefix) + why).c_str());
+}
+
+void App::OnDailyReportDone_(const notify::AgentSendOutcome& r, const std::string& today_date,
+                             bool manual) {
+    if (!manual) daily_report_in_flight_ = false;
+    if (r.ok) {
+        const int hour = notify::LocalHour(NowUnix());
+        // 自动发送成功，或手动发送时已过今日预定发送点：记录今日已发，避免 60s 后自动补发重推
+        if (!manual || hour >= cfg_.notify.daily_report_hour) {
+            daily_report_last_date_ = today_date;
+            cache_dirty_ = true;
+            SaveCacheNow(true);
+        }
+        daily_report_fail_date_.clear();
+        daily_report_fail_count_ = 0;
+        daily_report_next_retry_mono_ = 0;
+        Log::WriteF(LogLevel::Info, "agent", "余额每日日报已发送（date=%s, manual=%d）",
+                    today_date.c_str(), manual ? 1 : 0);
+    } else if (!manual) {
+        if (daily_report_fail_date_ != today_date) {
+            daily_report_fail_date_ = today_date;
+            daily_report_fail_count_ = 0;
+        }
+        ++daily_report_fail_count_;
+        daily_report_next_retry_mono_ = NowMono() + 15LL * 60 * 1000;
+    }
+    OnAgentPushDone_(r, manual ? AgentPushKind::DailyManual : AgentPushKind::DailyAuto);
+}
+
+void App::CheckDailyReport_() {
+    if (shutting_down_ || !agent_ || cfg_.query.pause) return;
+    if (!cfg_.notify.agent_enabled || !cfg_.notify.daily_report_enabled) return;
+    if (daily_report_in_flight_) return;
+
+    const int64_t now_utc = NowUnix();
+    if (!notify::ShouldSendDailyReport(now_utc, cfg_.notify.daily_report_hour,
+                                       daily_report_last_date_)) {
+        return;
+    }
+
+    const std::string today_date = notify::LocalDateString(now_utc);
+    const int64_t now_mono = NowMono();
+    if (daily_report_fail_date_ == today_date) {
+        if (daily_report_fail_count_ >= 4 || now_mono < daily_report_next_retry_mono_) return;
+    } else {
+        daily_report_fail_date_.clear();
+        daily_report_fail_count_ = 0;
+        daily_report_next_retry_mono_ = 0;
+    }
+
+    // 启动头 25 秒内等待余额账户首轮刷新完成，尽量携带实时最新余额而非缓存旧值；
+    // 若离线或超时，25 秒后仍按缓存/历史正常发出。
+    if (app_start_mono_ > 0 && now_mono - app_start_mono_ < 25LL * 1000) {
+        bool all_live = true;
+        for (const auto& a : accounts_) {
+            if (!a.cfg.enabled || !ProviderIsMoneyAccount(a.cfg.type)) continue;
+            if (!a.snap.IsConfigured()) continue;
+            if (a.snap.status != FetchStatus::Ok || a.snap.from_cache) {
+                all_live = false;
+                break;
+            }
+        }
+        if (!all_live) return;
+    }
+
+    const std::vector<AccountView> views = AccountViews(true, false);
+    const notify::DailyBalanceReport rep =
+        notify::BuildDailyBalanceReport(views, history_, now_utc);
+    if (!rep.has_accounts) return;
+
+    const std::string msg = notify::BuildAgentMessage(rep.title, rep.body);
+    daily_report_in_flight_ = true;
+    const bool started = agent_->Enqueue(
+        msg, Utf8ToWide(cfg_.notify.hermes_exe), cfg_.notify.agent_target,
+        [this, today_date](const notify::AgentSendOutcome& r) {
+            OnDailyReportDone_(r, today_date, false);
+        });
+    if (!started) daily_report_in_flight_ = false;
+    if (tray_) tray_->UpdateDetailText();
+}
+
+std::wstring App::CmdSendDailyReportNow() {
+    if (!agent_) return L"推送器未就绪";
+    const int64_t now_utc = NowUnix();
+    const std::vector<AccountView> views = AccountViews(true, false);
+    const notify::DailyBalanceReport rep =
+        notify::BuildDailyBalanceReport(views, history_, now_utc);
+    if (!rep.has_accounts) {
+        return L"当前没有已启用的余额类账户（DeepSeek / OpenRouter）";
+    }
+    const std::string today_date = notify::LocalDateString(now_utc);
+    const std::string msg = notify::BuildAgentMessage(rep.title, rep.body);
+    const bool started = agent_->Enqueue(
+        msg, Utf8ToWide(cfg_.notify.hermes_exe), cfg_.notify.agent_target,
+        [this, today_date](const notify::AgentSendOutcome& r) {
+            OnDailyReportDone_(r, today_date, true);
+        });
+    if (tray_) tray_->UpdateDetailText();
+    return started ? L"正在发送昨日余额日报（约 10 秒，结果见下方状态行）" : L"";
+}
+
+std::wstring App::CmdTestAgentPush() {
+    if (!agent_) return L"推送器未就绪";
+    // 与真实提醒走同一条路径（同一个推送器、同一条命令行），只是文本换成测试内容
+    const std::string local = FormatLocalShort(NowUnix()); // "YYYY-MM-DD HH:MM"
+    const std::wstring stamp = local.size() >= 5 ? Utf8ToWide(local.substr(local.size() - 5))
+                                                 : Utf8ToWide(local);
+    const std::string msg = notify::BuildAgentMessage(
+        L"【测试】QuotaBar 手机推送通道验证",
+        L"这是「发送测试」按钮发出的消息，收到说明通道正常。\n时间：" + stamp);
+    // 起不来时（目标非法/找不到 hermes.exe）回调已同步执行并回显了具体原因——这里返回空串，
+    // 免得一句笼统的「未能发出」把那条回显盖掉
+    const bool started = agent_->Enqueue(
+        msg, Utf8ToWide(cfg_.notify.hermes_exe), cfg_.notify.agent_target,
+        [this](const notify::AgentSendOutcome& r) {
+            OnAgentPushDone_(r, AgentPushKind::Test);
+        });
+    if (tray_) tray_->UpdateDetailText(); // 状态行切到「正在发送…」
+    return started ? L"正在发送测试消息（约 10 秒，结果见下方状态行）" : L"";
+}
+
+std::wstring App::AgentStatusText(bool* sending, bool* failed) const {
+    if (sending) *sending = false;
+    if (failed) *failed = false;
+    if (!agent_) return {};
+    if (agent_->Busy() || agent_->Pending() > 0) {
+        if (sending) *sending = true;
+        const size_t n = agent_->Pending();
+        return n ? L"正在发送…（另有 " + std::to_wstring(n) + L" 条排队，将合并成一条）"
+                 : L"正在发送…";
+    }
+    if (!agent_status_.has_result) {
+        return L"提醒触发时自动推送 · 点「发送测试」验证通道（约 10 秒）";
+    }
+    std::wstring stamp;
+    if (agent_status_.at_unix > 0) {
+        const std::string local = FormatLocalShort(agent_status_.at_unix);
+        stamp = local.size() >= 5 ? Utf8ToWide(local.substr(local.size() - 5)) : Utf8ToWide(local);
+    }
+    if (agent_status_.ok) return L"上次推送 " + stamp + L" · " + agent_status_.detail;
+    if (failed) *failed = true;
+    return L"上次推送 " + stamp + L" 失败 · " + agent_status_.detail;
+}
+
 void App::CmdClearLocalData() {
     // 调用方已确认；清空数据并回到零配置「环境雷达」空态（不再强塞 4 张未配置默认卡）
     WipeLocalData();
@@ -1439,6 +1741,13 @@ void App::CmdClearLocalData() {
     history_ = UsageHistory{}; // 历史随本地数据一并清除
     history_dirty_ = false;
     notify_.clear();           // 通知滞回/重置跟踪复位
+    agent_status_ = {};        // 推送状态行与失败提示去重一并复位
+    agent_fail_echoed_.clear();
+    daily_report_last_date_.clear();
+    daily_report_in_flight_ = false;
+    daily_report_fail_date_.clear();
+    daily_report_fail_count_ = 0;
+    daily_report_next_retry_mono_ = 0;
     aihot_notified_.clear();
     aihot_pending_.clear();
     UpdateAihotPopup();
@@ -1538,87 +1847,42 @@ bool App::CommitConfig(const AppConfig& next) {
 // 跟踪恒续（无论提醒开关），保证关闭再开启后不误报陈旧状态；提醒按各自开关发出：
 //  - 重置/耗尽恢复提醒由 cfg_.notify.reset_reminder 独立控制（触发范围 reset_trigger，
 //    弹窗方式 reset_popup_mode：系统 Toast / 独立置顶轻弹窗 / 耗尽独立弹窗）；
-//  - 低额阈值预警由 cfg_.notify.enabled 控制：百分比账户按逐账户 alert_pct + 5% 滞回，
-//    金额账户按 EffectiveLowCny + ¥2 滞回。codex 不参与低额预警，但完整参与重置检测。
+//  - 低额阈值预警由 cfg_.notify.enabled 控制：百分比账户（含 Codex）按逐窗口滞回 + 窗口名与
+//    重置倒计时提醒，金额账户按 EffectiveLowCny + ¥2 滞回。
 void App::OnNotifyThreshold(const AccountConfig& acc) {
     const ProviderSnapshot* snap = FindSnap(acc.id);
     if (!snap) return;
     notify::AccountNotifyTrack* tr = FindTrack_(acc.id);
-    std::wstring name = Utf8ToWide(acc.alias.empty() ? ProviderDefaultAlias(acc.type)
-                                                     : acc.alias);
+    // 首轮快照只建基线、不推手机（见 AccountNotifyTrack::observed）；本机弹窗不受影响
+    const bool first_look = !tr->observed;
 
     // ---- 1) 逐窗口重置 / 耗尽恢复检测（不依赖低额预警开关） ----
     const notify::ResetNotifyEvent rev =
         notify::EvaluateQuotaReset(*tr, acc, *snap, cfg_.notify);
+    tr->observed = true;
     if (rev.triggered && cfg_.notify.reset_reminder) {
         Log::WriteF(LogLevel::Info, "notify",
-                    "%s 触发重置提醒 exhausted=%d blocked=%d popup_mode=%d",
+                    "%s 触发重置提醒 exhausted=%d blocked=%d long_cycle=%d popup_mode=%d",
                     acc.id.c_str(), rev.from_exhausted ? 1 : 0, rev.still_blocked ? 1 : 0,
-                    cfg_.notify.reset_popup_mode);
+                    rev.has_long_cycle ? 1 : 0, cfg_.notify.reset_popup_mode);
         if (notify::ShouldUseFloatingPopup(cfg_.notify.reset_popup_mode, rev) && reset_popup_) {
             const bool urgent = rev.from_exhausted && !rev.still_blocked;
             reset_popup_->Show(rev.title, rev.body, urgent, urgent);
         } else {
             Notify_(rev.title.c_str(), rev.body, rev.style);
         }
+        if (!first_look) {
+            AgentNotify_(rev.title.c_str(), rev.body, notify::IsHighPriorityResetEvent(rev));
+        }
     }
 
     // ---- 2) 低额阈值预警（由 cfg_.notify.enabled 独立控制） ----
     if (!cfg_.notify.enabled) return;
-
-    int best = 101;
-    for (const auto& w : snap->windows) {
-        if (w.availability != Availability::Known || w.remaining_percent < 0) continue;
-        best = std::min(best, (int)w.remaining_percent);
-    }
-
-    if (ProviderAlertCapable(acc.type)) {
-        if (best == 101) return; // 暂无已知窗口
-        int thr = acc.alert_pct == 1 ? 0 // 关闭
-                  : acc.alert_pct > 0 ? acc.alert_pct
-                                      : std::min(std::max(cfg_.notify.kimi_threshold_pct, 1),
-                                                 99);
-        if (thr <= 0) return;
-        bool below = best <= thr;
-        bool rearm = best > thr + 5; // 滞回：回到阈值+5% 以上才可再次提醒
-        if (!below) {
-            if (rearm) tr->below_fired = false;
-            return;
-        }
-        if (tr->below_fired) return; // 已提醒过，仍低于阈值
-        tr->below_fired = true;
-        wchar_t buf[96];
-        swprintf_s(buf, L"%s 剩余额度 %d%%（低于 %d%%）", name.c_str(), best, thr);
-        Notify_(L"QuotaBar 额度提醒", buf, notify::ToastStyle::Silent);
-    } else if (acc.type == AccountType::Deepseek) {
-        const double eff_cny = EffectiveLowCny(acc, cfg_.notify.deepseek_threshold_cny);
-        if (eff_cny <= 0.0) return; // 逐账户关闭
-        const MoneyBalance* primary = PrimaryBalance(snap->balances);
-        if (!primary || !primary->has_total) return;
-        Decimal d = ParseDecimal(primary->total_raw);
-        Decimal zero{}; zero.valid = true;
-        if (!d.valid) return;
-        char tb[32];
-        sprintf_s(tb, "%.2f", eff_cny);
-        Decimal thr = ParseDecimal(tb);
-        char rearm_buf[32];
-        sprintf_s(rearm_buf, "%.2f", eff_cny + 2.0); // ¥2 滞回
-        Decimal rearm = ParseDecimal(rearm_buf);
-        bool below = CompareDecimal(d, thr) <= 0;
-        bool rearmed = CompareDecimal(d, rearm) > 0;
-        if (!below) {
-            if (rearmed) tr->below_fired = false;
-            return;
-        }
-        if (tr->below_fired) return;
-        tr->below_fired = true;
-        wchar_t buf[96];
-        swprintf_s(buf, L"%s 余额 %hs，低于 %hs", name.c_str(),
-                   FormatMoney(d, primary->currency).c_str(),
-                   FormatMoney(thr, primary->currency).c_str());
-        Notify_(L"QuotaBar 余额提醒", buf, notify::ToastStyle::Silent);
-    }
-    // codex：无阈值提醒定义（百分比窗口仅参与重置检测）
+    const notify::LowQuotaAlertEvent lev =
+        notify::EvaluateLowQuotaAlert(*tr, acc, *snap, cfg_.notify, NowUnix());
+    if (!lev.triggered) return;
+    Notify_(lev.title.c_str(), lev.body, notify::ToastStyle::Silent);
+    if (!first_look) AgentNotify_(lev.title.c_str(), lev.body, /*high_priority=*/false);
 }
 
 bool App::SaveConfigIfDirty_() {

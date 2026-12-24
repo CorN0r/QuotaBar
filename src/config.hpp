@@ -45,19 +45,29 @@ struct NotifyConfig {
     bool enabled = false;           // 低额度预警开关（默认关闭）
     bool reset_reminder = true;     // 额度窗口重置/耗尽恢复提醒（独立于低额预警，默认开启）
     bool aihot_reset_reminder = false; // AIHOT 平台重置预告提醒
-    // 重置提醒触发范围（落盘契约）：0=全部已消耗窗口重置  1=仅低额(≤阈值)或耗尽(0%)  2=仅耗尽(0%)恢复
-    int reset_trigger = 0;
+    // 重置提醒触发范围（落盘契约，只在末尾追加）：
+    //   0=全部已消耗窗口重置  1=仅低额(≤阈值)或耗尽(0%)  2=仅耗尽(0%)恢复
+    //   3=周/月长周期重置 + 任意窗口耗尽(0%)恢复（默认：过滤高频 5h 常规回血噪音）
+    int reset_trigger = 3;
     // 重置提醒弹窗方式（落盘契约）：0=Win11 系统通知  1=QuotaBar 独立置顶轻弹窗  2=普通系统通知+耗尽独立弹窗
     int reset_popup_mode = 0;
-    int kimi_threshold_pct = 20;    // 全局默认：百分比窗口（Kimi/GLM/Antigravity）剩余 ≤ 该值提醒
+    int kimi_threshold_pct = 20;    // 全局默认：百分比窗口（Kimi/Codex/GLM/Antigravity）剩余 ≤ 该值提醒
     double deepseek_threshold_cny = 5.0; // 金额账户（DeepSeek 等）余额 ≤ 该值提醒
+    // Agent 推送（notify.cpp AgentPusher）：经 Hermes 的 `hermes send` 把提醒发到手机 IM。
+    bool agent_enabled = false;          // 默认关闭
+    bool agent_priority_only = true;     // 默认仅推高优（耗尽恢复 / 周·月重置 / AIHOT 重置预告）；false=全部提醒
+    std::string agent_target = "weixin"; // hermes send --to 目标：平台名=该平台默认会话；或 platform:chat_id
+    std::string hermes_exe;              // 空=自动探测（%LOCALAPPDATA%\hermes\bin\hermes.exe → PATH）
+    // 余额类账户（DeepSeek / OpenRouter）每日消费日报（经 Hermes 推送昨日消耗）
+    bool daily_report_enabled = false;   // 默认关闭（需同时开启 agent_enabled）
+    int daily_report_hour = 9;           // 每日发送时刻（本地时区 0..23，默认 09:00；开机晚于此时自动补发）
 };
 
 // 账户类型（决定请求适配器与解析器；同类型可多账户，无 API Key 的本机凭证类除外——
 // codex 读 ~/.codex/auth.json、antigravity 读本机 hub，凭证源全机唯一，见 AccountConfig）
 // 数值即 config.json 的 accounts[].type 落盘契约：只在末尾追加，勿重排。
-enum class AccountType { Kimi, Codex, Glm, Deepseek, Antigravity };
-inline constexpr int kAccountTypeCount = 5; // 按类型索引的定长表用（provider_icons）
+enum class AccountType { Kimi, Codex, Glm, Deepseek, Antigravity, OpenRouter };
+inline constexpr int kAccountTypeCount = 6; // 按类型索引的定长表用（provider_icons）
 
 // 账户监控范围单一三态（P0 重构：取代原「👁 显隐 + 开关启停」正交双控）：
 //   Pinned    = 后台轮询 + 常驻任务栏/浮件 + 面板主卡片

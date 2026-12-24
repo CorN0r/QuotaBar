@@ -37,6 +37,38 @@ const wchar_t* PageTitle(int page) {
 }
 
 int g_dscroll = 0; // 显示设置页滚动偏移（px；ComputeDisp 钳制后统一应用）
+static int64_t g_detail_anim_start = 0;
+static bool g_detail_anim_on = false;
+static bool g_card_motion_on = false;
+
+static void SetCardMotionTimer(HWND h, bool on) {
+    if (!h) {
+        g_card_motion_on = false;
+        return;
+    }
+    if (on && !g_card_motion_on) {
+        if (SetTimer(h, kTimerCardMotion, 16, nullptr)) g_card_motion_on = true;
+    } else if (!on && g_card_motion_on) {
+        KillTimer(h, kTimerCardMotion);
+        g_card_motion_on = false;
+    }
+}
+
+static void SyncDetailAnimTimer(HWND h, int page) {
+    if (!h) {
+        g_detail_anim_on = false;
+        return;
+    }
+    const bool want = page == kPageQuota && IsWindowVisible(h) && !IsIconic(h) &&
+                      theme::AnimationsEnabled();
+    if (want && !g_detail_anim_on) {
+        if (g_detail_anim_start == 0) g_detail_anim_start = NowMono();
+        if (SetTimer(h, kTimerDetailAnim, 33, nullptr)) g_detail_anim_on = true;
+    } else if (!want && g_detail_anim_on) {
+        KillTimer(h, kTimerDetailAnim);
+        g_detail_anim_on = false;
+    }
+}
 
 // 统一工作区拆分：右侧检查器开启时左侧卡片区让出 340 DIP，绘制与 Relayout 单一来源
 static void ComputeShellRects(int w, int h, int page, bool insp_open, RECT& content,
@@ -53,49 +85,88 @@ static void ComputeShellRects(int w, int h, int page, bool insp_open, RECT& cont
 }
 
 // =========================================================
-// 窗口壳：48 DIP 整合标题栏（左品牌 + 中胶囊分段导航 + 右窗口控制）
+// 窗口壳：48 DIP 整合标题栏（左品牌 + 中哑光玻璃分段导航 + 右窗口控制）
 // =========================================================
 void PaintTitleBar(HDC m, App* app, int client_w, int page) {
     const int th = LS(kTitleDip);
+    const bool dark = theme::UiIsDark();
+    const COLORREF bar_bg = dark ? RGB(0x10, 0x14, 0x1D) : theme::kSSurfLow;
+    const COLORREF bar_div = dark ? RGB(0x22, 0x28, 0x36) : theme::kSCardBorder;
     RECT full{0, 0, client_w, th};
-    SetDCBrushColor(m, theme::kSSurfLow);
+    SetDCBrushColor(m, bar_bg);
     FillRect(m, &full, (HBRUSH)GetStockObject(DC_BRUSH));
-    HLinePx(m, 0, client_w, th - 1, theme::kSCardBorder);
+    HLinePx(m, 0, client_w, th - 1, bar_div);
 
-    // 左侧：Logo + 字标 + 版本号 + 异常/定位轻态胶囊
-    RECT logo = RC(LS(16), (th - LS(24)) / 2, LS(24), LS(24));
+    // 左侧：Logo + 无衬线字标 + 版本胶囊 + 异常/定位轻态胶囊
+    RECT logo = RC(LS(16), (th - LS(22)) / 2, LS(22), LS(22));
     DrawLogo(m, logo);
-    Txt(m, RECT{logo.right + LS(10), 0, logo.right + LS(98), th}, L"QuotaBar",
-        theme::TypeSize::Cap, true, theme::kSOnSurf, 0, 1, theme::kFontMono);
-    Txt(m, RECT{logo.right + LS(94), 0, logo.right + LS(148), th}, AppVersionText().c_str(),
-        theme::TypeSize::Mini, false, theme::kSOutline, 0, 1, theme::kFontMono);
+    const SIZE title_sz = Measure(m, L"QuotaBar", theme::TypeSize::Head, true, theme::kSOnSurf);
+    const int title_l = logo.right + LS(9);
+    const int title_r = title_l + (int)title_sz.cx + LS(4);
+    Txt(m, RECT{title_l, 0, title_r, th}, L"QuotaBar",
+        theme::TypeSize::Head, true, theme::kSOnSurf, 0, 1);
+    const std::wstring ver = AppVersionText();
+    const int vw = (int)Measure(m, ver.c_str(), theme::TypeSize::Mini, false, theme::kSOutline,
+                                theme::kFontMono)
+                       .cx +
+                   LS(12);
+    RECT ver_rc = RC(title_r + LS(6), (th - LS(20)) / 2, vw, LS(20));
+    FillRr(m, ver_rc, 6, dark ? RGB(0x19, 0x1E, 0x2A) : theme::kSInset);
+    Txt(m, ver_rc, ver.c_str(), theme::TypeSize::Mini, false, theme::kSOutline, 1, 1,
+        theme::kFontMono);
 
-    // 居中：顶部胶囊分段导航（取代 224 DIP 左侧导航栏）
-    const int nav_w = LS(336);
-    const int nav_h = LS(32);
+    // 居中：哑光磨砂玻璃分段导航（去高饱和纯蓝，选中态为玻璃浮块 + 薄荷光图标）
+    const int nav_w = LS(342);
+    const int nav_h = LS(34);
     const int nav_x = (client_w - nav_w) / 2;
     const int nav_y = (th - nav_h) / 2;
     RECT nav_box = RC(nav_x, nav_y, nav_w, nav_h);
-    FillRr(m, nav_box, 10, theme::kSSurfLow2);
-    StrokeRr(m, nav_box, 10, theme::kSCardBorder, 190, 1.0f);
-    const int nav_icons[kPageCount] = {IcDonut, IcRestart, IcTune};
-    const int cell_w = (nav_w - LS(4)) / kPageCount;
+    FillRr(m, nav_box, 11, dark ? RGB(0x0B, 0x0E, 0x15) : theme::kSInset);
+    StrokeRr(m, nav_box, 11, bar_div, 200, 1.0f);
+    const int nav_icons[kPageCount] = {IcDonut, IcCalendar, IcTune};
+    const int cell_w = (nav_w - LS(6)) / kPageCount;
     for (int i = 0; i < kPageCount; ++i) {
-        RECT cr{nav_box.left + LS(2) + i * cell_w, nav_box.top + LS(2),
-                i == kPageCount - 1 ? (nav_box.right - LS(2))
-                                    : (nav_box.left + LS(2) + (i + 1) * cell_w),
-                nav_box.bottom - LS(2)};
+        RECT cr{nav_box.left + LS(3) + i * cell_w, nav_box.top + LS(3),
+                i == kPageCount - 1 ? (nav_box.right - LS(3))
+                                    : (nav_box.left + LS(3) + (i + 1) * cell_w),
+                nav_box.bottom - LS(3)};
         const int id = kWNav0 + i;
         const bool active = i == page;
-        if (active) FillRr(m, cr, 8, theme::kSPrimCont);
-        else if (Hot(id)) FillRr(m, cr, 8, theme::kSSurfHigh);
-        const COLORREF fg = active ? theme::kSOnPrimCont : theme::kSOnSurfVar;
+        if (active) {
+            theme::EnsureGdiplus();
+            Gdiplus::Graphics g(m);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            const float x = (float)cr.left, y = (float)cr.top;
+            const float w = (float)(cr.right - cr.left), h = (float)(cr.bottom - cr.top);
+            const float rad = (float)LS(8);
+            const float d = rad * 2.0f;
+            Gdiplus::GraphicsPath p;
+            p.AddArc(x, y, d, d, 180.0f, 90.0f);
+            p.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+            p.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+            p.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+            p.CloseFigure();
+            Gdiplus::LinearGradientBrush br(
+                Gdiplus::PointF(x, y), Gdiplus::PointF(x, y + h),
+                dark ? Gdiplus::Color(255, 42, 50, 66) : Gdiplus::Color(255, 255, 255, 255),
+                dark ? Gdiplus::Color(255, 29, 35, 48) : Gdiplus::Color(255, 244, 248, 253));
+            g.FillPath(&br, &p);
+            Gdiplus::Pen rim(dark ? Gdiplus::Color(46, 255, 255, 255)
+                                  : Gdiplus::Color(30, 15, 23, 42),
+                             1.0f);
+            g.DrawPath(&rim, &p);
+        } else if (Hot(id)) {
+            FillRr(m, cr, 8, dark ? RGB(0x18, 0x1D, 0x29) : theme::kSSurfHigh);
+        }
+        const COLORREF ic_fg = active ? (dark ? RGB(75, 247, 212) : theme::kSSecondary)
+                                      : theme::kSOnSurfVar;
+        const COLORREF tx_fg = active ? theme::kSOnSurf : theme::kSOnSurfVar;
         const int ic_sz = LS(13);
         const int ic_x = cr.left + LS(14);
-        Icon(m, nav_icons[i], RC(ic_x, (cr.top + cr.bottom - ic_sz) / 2, ic_sz, ic_sz), fg, 255,
-             1.6f);
+        Icon(m, nav_icons[i], RC(ic_x, (cr.top + cr.bottom - ic_sz) / 2, ic_sz, ic_sz), ic_fg, 255,
+             1.65f);
         Txt(m, RECT{ic_x + ic_sz + LS(6), cr.top, cr.right - LS(6), cr.bottom}, PageTitle(i),
-            theme::TypeSize::Cap, active, fg, 0, 1);
+            theme::TypeSize::Cap, active, tx_fg, 0, 1);
         AddHit(cr, id);
     }
 
@@ -105,12 +176,12 @@ void PaintTitleBar(HDC m, App* app, int client_w, int page) {
         const wchar_t* live = arr ? L"定位中" : L"已暂停";
         const COLORREF lc = arr ? theme::kSPrimary : theme::kSTertiary;
         SIZE ls2 = Measure(m, live, theme::TypeSize::Mini, true, lc);
-        const int px = logo.right + LS(148);
+        const int px = ver_rc.right + LS(8);
         const int pw = ls2.cx + LS(24);
         if (px + pw + LS(10) < nav_box.left) {
             RECT lp = RC(px, (th - LS(22)) / 2, pw, LS(22));
-            FillRr(m, lp, 11, Blend(lc, theme::kSSurfLow, 42));
-            StrokeRr(m, lp, 11, Blend(lc, theme::kSSurfLow, 125), 160, 1.0f);
+            FillRr(m, lp, 11, Blend(lc, bar_bg, 42));
+            StrokeRr(m, lp, 11, Blend(lc, bar_bg, 125), 160, 1.0f);
             Dot(m, lp.left + LS(9), (lp.top + lp.bottom) / 2, 5, lc);
             Txt(m, RECT{lp.left + LS(15), lp.top, lp.right - LS(6), lp.bottom}, live,
                 theme::TypeSize::Mini, true, lc, 0, 1);
@@ -180,7 +251,8 @@ void PaintDetail(HWND h, HDC hdc, const TrayUi* self) {
         buf_h = rc.bottom;
     }
     RECT full{0, 0, buf_w, buf_h};
-    SetDCBrushColor(mem, theme::kSbg);
+    const COLORREF canvas_bg = theme::UiIsDark() ? RGB(0x0B, 0x0E, 0x14) : theme::kSbg;
+    SetDCBrushColor(mem, canvas_bg);
     FillRect(mem, &full, (HBRUSH)GetStockObject(DC_BRUSH));
 
     App* app = (App*)GetWindowLongPtrW(GetWindow(h, GW_OWNER), GWLP_USERDATA);
@@ -239,8 +311,145 @@ int SliderValueFrom(const RECT& rc, int vmin, int vmax, int x) {
     return ui::SliderValueFrom(rc, vmin, vmax, x, g_layout_dpi);
 }
 
-int ComputeDragTarget(POINT pt, int from_vis) {
-    return ui::ComputeDragTarget(pt, from_vis, g_qlayout.cards);
+static RECT CurrentQuotaContent(HWND h, App* app, int page) {
+    RECT rc{}, content{}, drawer{};
+    if (!h) return content;
+    GetClientRect(h, &rc);
+    const bool insp_open = page == kPageQuota && app && g_insp.Open() &&
+                           app->FindAccount(g_insp.account_id) != nullptr;
+    ComputeShellRects(rc.right, rc.bottom, page, insp_open, content, drawer);
+    return content;
+}
+
+static void BeginCardDrag(HWND h, TrayUi* self, int vi, POINT cur_pt) {
+    if (!self || !self->AppPtr()) return;
+    App* app = self->AppPtr();
+    const int n = (int)g_qlayout.vis_idx.size();
+    if (n < 2 || vi < 0 || vi >= n) return;
+    const auto& accs = app->Accounts();
+    const int ai = g_qlayout.vis_idx[(size_t)vi];
+    if (ai < 0 || ai >= (int)accs.size()) return;
+    const std::string drag_id = accs[(size_t)ai].cfg.id;
+
+    // 尊重实时呈现矩形（支持归位途中直接再次抓起，零跳变）
+    RECT cur_rc = g_qlayout.cards[(size_t)vi];
+    if (CardMotionSlot* ms = g_card_drag.FindSlot(drag_id)) {
+        cur_rc = RECT{(int)std::round(ms->l), (int)std::round(ms->t), (int)std::round(ms->r),
+                      (int)std::round(ms->b)};
+    }
+
+    // 为所有邻居卡片保留或播种初始弹簧矩形（按 account_id 绑定）
+    std::vector<CardMotionSlot> seeded;
+    seeded.reserve((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        if (i == vi) continue;
+        const std::string& aid = accs[(size_t)g_qlayout.vis_idx[(size_t)i]].cfg.id;
+        if (CardMotionSlot* prev = g_card_drag.FindSlot(aid)) {
+            seeded.push_back(*prev);
+        } else {
+            const RECT& r = g_qlayout.cards[(size_t)i];
+            seeded.push_back({aid, (float)r.left, (float)r.top, (float)r.right, (float)r.bottom,
+                              0.0f, 0.0f, 0.0f, 0.0f});
+        }
+    }
+    g_card_drag.slots = std::move(seeded);
+    g_card_drag.settling_id.clear();
+
+    g_card_drag.from_vis = vi;
+    g_card_drag.target_slot = vi;
+    g_card_drag.drag_id = drag_id;
+    g_card_drag.orig_w = std::max(1, (int)(cur_rc.right - cur_rc.left));
+    g_card_drag.orig_h = std::max(1, (int)(cur_rc.bottom - cur_rc.top));
+    g_card_drag.grab_offset = POINT{
+        std::clamp((int)(g_card_drag.start_pt.x - cur_rc.left), 0, g_card_drag.orig_w),
+        std::clamp((int)(g_card_drag.start_pt.y - cur_rc.top), 0, g_card_drag.orig_h),
+    };
+
+    // 起拖瞬间快照固定文档槽位（防不同高度卡片换位时触发往返振荡）
+    g_card_drag.base_slots_doc.clear();
+    g_card_drag.base_slots_doc.reserve((size_t)n);
+    for (const RECT& r : g_qlayout.cards) {
+        g_card_drag.base_slots_doc.push_back(
+            RECT{r.left, r.top + g_q.scroll, r.right, r.bottom + g_q.scroll});
+    }
+
+    const RECT& ph0 = g_qlayout.cards[(size_t)vi];
+    g_card_drag.ph_l = (float)ph0.left;
+    g_card_drag.ph_t = (float)ph0.top;
+    g_card_drag.ph_r = (float)ph0.right;
+    g_card_drag.ph_b = (float)ph0.bottom;
+    g_card_drag.ph_vl = g_card_drag.ph_vt = g_card_drag.ph_vr = g_card_drag.ph_vb = 0.0f;
+    g_card_drag.ph_init = true;
+
+    const int64_t now = NowMono();
+    g_card_drag.last_move_pt = cur_pt;
+    g_card_drag.last_move_ms = now;
+    g_card_drag.last_tick_ms = now;
+    g_card_drag.vel_x = g_card_drag.vel_y = 0.0f;
+    if (!theme::AnimationsEnabled()) {
+        g_card_drag.lift = 1.0f;
+        g_card_drag.lift_vel = 0.0f;
+    }
+
+    g_card_drag.press_vis = -1;
+    g_hover = -1;
+    g_pressed = -1;
+    g_card_hover = -1;
+
+    RECT content = CurrentQuotaContent(h, app, self->page());
+    SyncCardDragMotion(h, app, content);
+    SetCardMotionTimer(h, true);
+    SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+    InvalidateRect(h, nullptr, FALSE);
+}
+
+static void FinishCardDrag(HWND h, TrayUi* self, bool commit) {
+    if (!g_card_drag.Dragging()) return;
+    // ReleaseCapture 会同步派发 WM_CAPTURECHANGED：必须在 ReleaseCapture 之前快照全部状态
+    const int from = g_card_drag.from_vis;
+    const int slot = g_card_drag.target_slot;
+    const std::string drag_id = g_card_drag.drag_id;
+    const int lift_dy = -(int)std::round(LSf(4.0f) * g_card_drag.lift);
+    const float fl = g_card_drag.float_x;
+    const float ft = g_card_drag.float_y + (float)lift_dy;
+    const float fr = fl + (float)g_card_drag.orig_w;
+    const float fb = ft + (float)g_card_drag.orig_h;
+    const bool recent_move = (NowMono() - g_card_drag.last_move_ms) <= 90;
+    const float vx = recent_move ? std::clamp(g_card_drag.vel_x, -1800.0f, 1800.0f) : 0.0f;
+    const float vy = recent_move ? std::clamp(g_card_drag.vel_y, -1800.0f, 1800.0f) : 0.0f;
+
+    g_card_drag.ResetDragOnly();
+    if (GetCapture() == h) ReleaseCapture();
+
+    App* app = self ? self->AppPtr() : nullptr;
+    if (commit && app && slot >= 0 && slot != from && !drag_id.empty()) {
+        if (!app->MoveAccountOrder(drag_id, slot))
+            UiEcho(h, kEchoErr, L"已排序，但写入失败（密钥对位未更新，请重试）");
+        g_draft.cfg = app->Cfg();
+        if (self) self->Relayout();
+    }
+
+    if (theme::AnimationsEnabled() && !drag_id.empty()) {
+        g_card_drag.settling_id = drag_id;
+        g_card_drag.last_tick_ms = NowMono();
+        if (CardMotionSlot* existing = g_card_drag.FindSlot(drag_id)) {
+            existing->l = fl;
+            existing->t = ft;
+            existing->r = fr;
+            existing->b = fb;
+            existing->vl = vx;
+            existing->vt = vy;
+            existing->vr = vx;
+            existing->vb = vy;
+        } else {
+            g_card_drag.slots.push_back({drag_id, fl, ft, fr, fb, vx, vy, vx, vy});
+        }
+        SetCardMotionTimer(h, true);
+    } else {
+        g_card_drag.ResetAll();
+        SetCardMotionTimer(h, false);
+    }
+    InvalidateRect(h, nullptr, FALSE);
 }
 
 void ApplySlotLive(TrayUi* self, int v) {
@@ -331,10 +540,11 @@ void SetEditMask(HWND edit, bool masked) {
 // 弹出逐账户低额预警档位菜单（百分比 & 金额账户通用，检查器内即选即存）
 static void ShowAccountAlertMenu(HWND h, App* app, const AccountState& st) {
     HMENU m = CreatePopupMenu();
-    if (st.cfg.type == AccountType::Deepseek) {
+    if (ProviderIsMoneyAccount(st.cfg.type)) {
         enum { kCnInh = 240, kCnOff = 241, kCnBase = 242 };
+        const wchar_t* sym = ProviderCurrencySymbol(st.cfg.type);
         wchar_t inh[48];
-        swprintf_s(inh, L"继承全局（¥%.0f）", app->Cfg().notify.deepseek_threshold_cny);
+        swprintf_s(inh, L"继承全局（%ls%.0f）", sym, app->Cfg().notify.deepseek_threshold_cny);
         const bool is_off = st.cfg.alert_cny < 0.0 || st.cfg.alert_pct == 1;
         const bool is_inh = !is_off && st.cfg.alert_cny == 0.0;
         AppendMenuW(m, MF_STRING | (is_inh ? MF_CHECKED : 0), kCnInh, inh);
@@ -343,7 +553,7 @@ static void ShowAccountAlertMenu(HWND h, App* app, const AccountState& st) {
         static const double kLv[5] = {2.0, 5.0, 10.0, 20.0, 50.0};
         for (int li = 0; li < 5; ++li) {
             wchar_t t[32];
-            swprintf_s(t, L"余额 ≤ ¥%.0f", kLv[li]);
+            swprintf_s(t, L"余额 ≤ %ls%.0f", sym, kLv[li]);
             const bool ck = !is_off && std::fabs(st.cfg.alert_cny - kLv[li]) < 0.01;
             AppendMenuW(m, MF_STRING | (ck ? MF_CHECKED : 0), kCnBase + li, t);
         }
@@ -484,7 +694,8 @@ void HandleAction(TrayUi* self, HWND h, int id) {
             return;
         case kWRadarCreate: {
             static const AccountType kApi[ui::kRadarApiCount] = {
-                AccountType::Kimi, AccountType::Glm, AccountType::Deepseek};
+                AccountType::Kimi, AccountType::Glm, AccountType::Deepseek,
+                AccountType::OpenRouter};
             const AccountType t =
                 kApi[std::min(std::max(g_q.radar_type, 0), ui::kRadarApiCount - 1)];
             std::wstring alias = EditTextW(GetDlgItem(h, kEditAddAlias));
@@ -885,10 +1096,36 @@ void HandleAction(TrayUi* self, HWND h, int id) {
             InvalidateRect(h, nullptr, FALSE);
             return;
         }
-        case kWAihotResetRem: {
+        case kWAihotResetRem:
+        case kWResetAlertChip: {
             AppConfig cfg = app->Cfg();
             cfg.notify.aihot_reset_reminder = !cfg.notify.aihot_reset_reminder;
             if (!app->CommitConfig(cfg)) UiEcho(h, kEchoErr, L"已切换，但写入配置失败");
+            else
+                UiEcho(h, kEchoOk,
+                       cfg.notify.aihot_reset_reminder ? L"已开启重置公告弹窗提醒"
+                                                       : L"已关闭重置公告弹窗提醒");
+            g_draft.cfg = app->Cfg();
+            InvalidateRect(h, nullptr, FALSE);
+            return;
+        }
+        case kWResetRefresh: {
+            app->StartAihotMonitor();
+            UiEcho(h, kEchoInfo, L"已触发平台重置公告检查");
+            InvalidateRect(h, nullptr, FALSE);
+            return;
+        }
+        case kWQuotaFreqCycle: {
+            AppConfig cfg = app->Cfg();
+            const int next = (ActiveFreqPresetIdx(cfg.query) + 1) % 4;
+            cfg.query.interval_sec = kFreqPresets[next].sec;
+            cfg.query.power_save = kFreqPresets[next].power_save;
+            if (!app->CommitConfig(cfg)) {
+                UiEcho(h, kEchoErr, L"已切换，但写入配置失败");
+            } else {
+                std::wstring msg = std::wstring(L"刷新频率已切至每 ") + kFreqPresets[next].label;
+                UiEcho(h, kEchoOk, msg.c_str());
+            }
             g_draft.cfg = app->Cfg();
             InvalidateRect(h, nullptr, FALSE);
             return;
@@ -898,11 +1135,70 @@ void HandleAction(TrayUi* self, HWND h, int id) {
             UiEcho(h, kEchoInfo, msg.c_str());
             return;
         }
+        case kWAgentPush: {
+            AppConfig cfg = app->Cfg();
+            cfg.notify.agent_enabled = !cfg.notify.agent_enabled;
+            if (!app->CommitConfig(cfg)) UiEcho(h, kEchoErr, L"已切换，但写入配置失败");
+            g_draft.cfg = app->Cfg();
+            InvalidateRect(h, nullptr, FALSE);
+            return;
+        }
+        case kWAgentTargetDec:
+        case kWAgentTargetInc: {
+            AppConfig cfg = app->Cfg();
+            cfg.notify.agent_target = notify::AgentTargetStep(
+                cfg.notify.agent_target, id == kWAgentTargetInc ? 1 : -1);
+            if (!app->CommitConfig(cfg)) UiEcho(h, kEchoErr, L"已切换，但写入配置失败");
+            g_draft.cfg = app->Cfg();
+            InvalidateRect(h, nullptr, FALSE);
+            return;
+        }
+        case kWAgentPrioHigh:
+        case kWAgentPrioAll: {
+            AppConfig cfg = app->Cfg();
+            cfg.notify.agent_priority_only = (id == kWAgentPrioHigh);
+            if (!app->CommitConfig(cfg)) UiEcho(h, kEchoErr, L"已切换，但写入配置失败");
+            g_draft.cfg = app->Cfg();
+            InvalidateRect(h, nullptr, FALSE);
+            return;
+        }
+        case kWAgentTest: {
+            // 起不来时 CmdTestAgentPush 的回调已经回显了具体原因，返回空串即不再盖一条
+            std::wstring msg = app->CmdTestAgentPush();
+            if (!msg.empty()) UiEcho(h, kEchoInfo, msg.c_str());
+            return;
+        }
+        case kWDailyReport: {
+            AppConfig cfg = app->Cfg();
+            cfg.notify.daily_report_enabled = !cfg.notify.daily_report_enabled;
+            if (!app->CommitConfig(cfg)) UiEcho(h, kEchoErr, L"已切换，但写入配置失败");
+            g_draft.cfg = app->Cfg();
+            InvalidateRect(h, nullptr, FALSE);
+            return;
+        }
+        case kWDailyHourDec:
+        case kWDailyHourInc: {
+            AppConfig cfg = app->Cfg();
+            const int cur = std::min(std::max(cfg.notify.daily_report_hour, 0), 23);
+            cfg.notify.daily_report_hour = (cur + (id == kWDailyHourInc ? 1 : 23)) % 24;
+            if (!app->CommitConfig(cfg)) UiEcho(h, kEchoErr, L"已修改，但写入配置失败");
+            g_draft.cfg = app->Cfg();
+            InvalidateRect(h, nullptr, FALSE);
+            return;
+        }
+        case kWDailyReportSend: {
+            std::wstring msg = app->CmdSendDailyReportNow();
+            if (!msg.empty()) UiEcho(h, kEchoInfo, msg.c_str());
+            return;
+        }
         case kWResetTrig0:
         case kWResetTrig1:
-        case kWResetTrig2: {
+        case kWResetTrig2:
+        case kWResetTrig3: {
+            // 与 display_page.cpp 的段序 {3, 2, 1, 0} 保持一致
+            static const int kOrder[4] = {3, 2, 1, 0};
             AppConfig cfg = app->Cfg();
-            cfg.notify.reset_trigger = id - kWResetTrig0;
+            cfg.notify.reset_trigger = kOrder[id - kWResetTrig0];
             if (!app->CommitConfig(cfg)) UiEcho(h, kEchoErr, L"已切换，但写入配置失败");
             g_draft.cfg = app->Cfg();
             InvalidateRect(h, nullptr, FALSE);
@@ -1072,6 +1368,8 @@ LRESULT CALLBACK DetailProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (l & PRF_CLIENT) PaintDetail(h, (HDC)w, self);
             break;
         case WM_SIZE:
+            g_card_drag.ResetAll();
+            SetCardMotionTimer(h, false);
             if (GetDpiForWindow(h) != (UINT)g_layout_dpi) {
                 SetLayoutDpi(h);
                 ApplyEditFonts(h);
@@ -1080,6 +1378,8 @@ LRESULT CALLBACK DetailProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         case WM_DPICHANGED: {
+            g_card_drag.ResetAll();
+            SetCardMotionTimer(h, false);
             SetLayoutDpi(h);
             ApplyEditFonts(h);
             LPRECT r = (LPRECT)l;
@@ -1151,23 +1451,29 @@ LRESULT CALLBACK DetailProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             break;
         case WM_MOUSEMOVE: {
             POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            const bool cursor_moved = pt.x != g_cursor_pt.x || pt.y != g_cursor_pt.y;
             g_cursor_pt = pt;
             if (self && self->page() == kPageQuota) {
                 int card_at = -1;
-                for (size_t ci = 0; ci < g_qlayout.cards.size(); ++ci)
-                    if (PtInRect(&g_qlayout.cards[ci], pt)) { card_at = (int)ci; break; }
+                if (!g_card_drag.Dragging()) {
+                    for (size_t ci = 0; ci < g_qlayout.cards.size(); ++ci)
+                        if (PtInRect(&g_qlayout.cards[ci], pt)) { card_at = (int)ci; break; }
+                }
                 if (card_at != g_card_hover) {
                     g_card_hover = card_at;
                     InvalidateRect(h, nullptr, FALSE);
                 }
                 // 右侧检查器趋势图交互十字准星跟踪
                 static bool was_in_plot = false;
-                const bool in_plot =
-                    g_insp.Open() && PtInRect(&g_insp.layout.plot, pt) != FALSE;
+                const bool in_plot = !g_card_drag.Dragging() && g_insp.Open() &&
+                                     PtInRect(&g_insp.layout.plot, pt) != FALSE;
                 if (in_plot || was_in_plot) {
                     was_in_plot = in_plot;
                     InvalidateRect(h, nullptr, FALSE);
                 }
+            }
+            if (cursor_moved && !g_detail_anim_on && pt.y >= LS(kTitleDip)) {
+                InvalidateRect(h, nullptr, FALSE); // 非动画页跟随鼠标追光漫射
             }
             if (g_slide_drag) {
                 RECT rc = RectOfHit(g_slide_drag);
@@ -1176,8 +1482,26 @@ LRESULT CALLBACK DetailProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 int v = SliderValueFrom(rc, vmin, vmax, pt.x);
                 ApplySlideLive(self, g_slide_drag, v);
                 InvalidateRect(h, nullptr, FALSE);
-            } else if (g_drag_from >= 0) {
-                g_drag_target = ComputeDragTarget(pt, g_drag_from);
+            } else if (g_card_drag.Dragging()) {
+                const int64_t now_ms = NowMono();
+                const int64_t dt_ms = now_ms - g_card_drag.last_move_ms;
+                if (dt_ms > 0 && dt_ms < 120) {
+                    const float dt_s = (float)dt_ms / 1000.0f;
+                    const float inst_vx = (float)(pt.x - g_card_drag.last_move_pt.x) / dt_s;
+                    const float inst_vy = (float)(pt.y - g_card_drag.last_move_pt.y) / dt_s;
+                    g_card_drag.vel_x = g_card_drag.vel_x * 0.55f + inst_vx * 0.45f;
+                    g_card_drag.vel_y = g_card_drag.vel_y * 0.55f + inst_vy * 0.45f;
+                } else if (dt_ms >= 120) {
+                    g_card_drag.vel_x = 0.0f;
+                    g_card_drag.vel_y = 0.0f;
+                }
+                g_card_drag.last_move_pt = pt;
+                g_card_drag.last_move_ms = now_ms;
+                if (self && self->AppPtr()) {
+                    RECT content = CurrentQuotaContent(h, self->AppPtr(), self->page());
+                    SyncCardDragMotion(h, self->AppPtr(), content);
+                }
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
                 InvalidateRect(h, nullptr, FALSE);
             } else {
                 int hv = HitAt(pt);
@@ -1186,18 +1510,15 @@ LRESULT CALLBACK DetailProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     InvalidateRect(h, nullptr, FALSE);
                 }
                 const bool is_drag_zone =
-                    hv >= kWAccBase && (hv - kWAccBase) % kAccStride == kAccDrag;
+                    hv >= kWAccBase && (hv - kWAccBase) % kAccStride == kAccDrag &&
+                    g_qlayout.vis_idx.size() >= 2;
                 SetCursor(LoadCursorW(nullptr, is_drag_zone ? IDC_SIZEALL
                                                             : (hv > kWNone ? IDC_HAND
                                                                            : IDC_ARROW)));
-                if (g_drag_press_vis >= 0 && g_pressed >= kWAccBase) {
-                    int dx = pt.x - g_drag_start.x, dy = pt.y - g_drag_start.y;
+                if (g_card_drag.press_vis >= 0 && g_pressed >= kWAccBase) {
+                    int dx = pt.x - g_card_drag.start_pt.x, dy = pt.y - g_card_drag.start_pt.y;
                     if (abs(dx) > LS(6) || abs(dy) > LS(6)) {
-                        g_drag_from = g_drag_press_vis;
-                        g_drag_target = ComputeDragTarget(pt, g_drag_from);
-                        g_drag_press_vis = -1;
-                        g_hover = -1;
-                        InvalidateRect(h, nullptr, FALSE);
+                        BeginCardDrag(h, self, g_card_drag.press_vis, pt);
                     }
                 }
             }
@@ -1209,8 +1530,8 @@ LRESULT CALLBACK DetailProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         case WM_MOUSELEAVE:
             g_tracked = false;
-            g_cursor_pt = POINT{-1, -1};
-            if (g_hover != -1 || g_card_hover != -1 || g_insp.Open()) {
+            if (!g_card_drag.Dragging()) g_cursor_pt = POINT{-1, -1};
+            if (!g_card_drag.Dragging() && (g_hover != -1 || g_card_hover != -1 || g_insp.Open())) {
                 g_hover = -1;
                 g_card_hover = -1;
                 InvalidateRect(h, nullptr, FALSE);
@@ -1225,7 +1546,18 @@ LRESULT CALLBACK DetailProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (g_insp.Open() && PtInRect(&g_insp.layout.panel, pt)) {
                     g_insp.scroll += delta > 0 ? -LS(56) : LS(56);
                 } else {
+                    const int old_sc = g_q.scroll;
                     g_q.scroll += delta > 0 ? -LS(64) : LS(64);
+                    if (g_card_drag.Animating() && self->AppPtr()) {
+                        RECT content = CurrentQuotaContent(h, self->AppPtr(), self->page());
+                        ComputeQuota(self->AppPtr(), content);
+                        const int dsc = g_q.scroll - old_sc;
+                        if (dsc != 0) {
+                            g_card_drag.ShiftY(-dsc);
+                            if (g_card_drag.Dragging())
+                                SyncCardDragMotion(h, self->AppPtr(), content);
+                        }
+                    }
                 }
             } else if (self->page() == kPageDisplay) {
                 g_dscroll += delta > 0 ? -LS(64) : LS(64);
@@ -1249,11 +1581,15 @@ LRESULT CALLBACK DetailProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     ApplySlideLive(self, id, v);
                 } else {
                     g_pressed = id;
-                    if (id >= kWAccBase && (id - kWAccBase) % kAccStride == kAccDrag) {
-                        int vi = (id - kWAccBase) / kAccStride;
-                        if (vi >= 0 && vi < (int)g_qlayout.vis_idx.size()) {
-                            g_drag_press_vis = vi;
-                            g_drag_start = pt;
+                    if (id >= kWAccBase && id < kWAccBase + kAccMaxCount * kAccStride) {
+                        const int sub = (id - kWAccBase) % kAccStride;
+                        if ((sub == kAccDrag || sub == kAccBody) &&
+                            g_qlayout.vis_idx.size() >= 2) {
+                            int vi = (id - kWAccBase) / kAccStride;
+                            if (vi >= 0 && vi < (int)g_qlayout.vis_idx.size()) {
+                                g_card_drag.press_vis = vi;
+                                g_card_drag.start_pt = pt;
+                            }
                         }
                     }
                 }
@@ -1267,42 +1603,33 @@ LRESULT CALLBACK DetailProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             const int drag = g_slide_drag;
             g_slide_drag = 0;
-            const int card_drag_from = g_drag_from;
+            if (g_card_drag.Dragging()) {
+                g_cursor_pt = pt;
+                if (self && self->AppPtr()) {
+                    RECT content = CurrentQuotaContent(h, self->AppPtr(), self->page());
+                    SyncCardDragMotion(h, self->AppPtr(), content);
+                }
+                FinishCardDrag(h, self, true);
+                return 0;
+            }
             if (GetCapture() == h) ReleaseCapture();
             if (drag) {
                 CommitSlide(self, drag);
                 InvalidateRect(h, nullptr, FALSE);
                 return 0;
             }
-            if (card_drag_from >= 0) {
-                int from = card_drag_from;
-                int slot = ComputeDragTarget(pt, from);
-                g_drag_from = -1;
-                g_drag_target = -1;
-                g_drag_press_vis = -1;
-                if (slot >= 0 && slot != from && self && self->AppPtr() &&
-                    from < (int)g_qlayout.vis_idx.size()) {
-                    const auto& accs = self->AppPtr()->Accounts();
-                    int ai = g_qlayout.vis_idx[from];
-                    if (ai >= 0 && ai < (int)accs.size()) {
-                        if (!self->AppPtr()->MoveAccountOrder(accs[ai].cfg.id, slot))
-                            UiEcho(h, kEchoErr, L"已排序，但写入失败（密钥对位未更新，请重试）");
-                        self->RebuildPage();
-                        return 0;
-                    }
-                }
-                InvalidateRect(h, nullptr, FALSE);
-                return 0;
-            }
-            g_drag_press_vis = -1;
+            g_card_drag.press_vis = -1;
             g_pressed = -1;
             int id = HitAt(pt);
             if (id > kWNone) {
-                // 在卡片头部点击未拖拽（<=6px）同样打开该账户检查器
-                if (id >= kWAccBase && (id - kWAccBase) % kAccStride == kAccDrag) {
-                    int vi = (id - kWAccBase) / kAccStride;
-                    HandleAction(self, h, kWAccBase + vi * kAccStride + kAccSelect);
-                    return 0;
+                // 在卡片头部或主体点击未拖拽（<=6 DIP）打开该账户检查器
+                if (id >= kWAccBase && id < kWAccBase + kAccMaxCount * kAccStride) {
+                    const int sub = (id - kWAccBase) % kAccStride;
+                    if (sub == kAccDrag || sub == kAccBody) {
+                        int vi = (id - kWAccBase) / kAccStride;
+                        HandleAction(self, h, kWAccBase + vi * kAccStride + kAccSelect);
+                        return 0;
+                    }
                 }
                 HandleAction(self, h, id);
                 return 0;
@@ -1310,13 +1637,27 @@ LRESULT CALLBACK DetailProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             InvalidateRect(h, nullptr, FALSE);
             break;
         }
+        case WM_RBUTTONDOWN:
+            if (g_card_drag.Dragging()) {
+                FinishCardDrag(h, self, false);
+                return 0;
+            }
+            break;
+        case WM_KEYDOWN:
+            if (w == VK_ESCAPE && g_card_drag.Dragging()) {
+                FinishCardDrag(h, self, false);
+                return 0;
+            }
+            break;
         case WM_CAPTURECHANGED:
             g_pressed = -1;
             g_slide_drag = 0;
-            g_drag_press_vis = -1;
-            g_drag_from = -1;
-            g_drag_target = -1;
-            InvalidateRect(h, nullptr, FALSE);
+            g_card_drag.press_vis = -1;
+            if (g_card_drag.Dragging()) {
+                FinishCardDrag(h, self, false);
+            } else {
+                InvalidateRect(h, nullptr, FALSE);
+            }
             break;
         case WM_CTLCOLOREDIT: {
             HDC hdc = (HDC)w;
@@ -1360,7 +1701,8 @@ LRESULT CALLBACK DetailProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                         App* app = self ? self->AppPtr() : nullptr;
                         if (app && app->Accounts().empty()) {
                             int rt = *guessed == AccountType::Glm ? 1
-                                     : (*guessed == AccountType::Deepseek ? 2 : 0);
+                                     : (*guessed == AccountType::Deepseek ? 2
+                                        : (*guessed == AccountType::OpenRouter ? 3 : 0));
                             if (g_q.radar_type != rt) {
                                 g_q.radar_type = rt;
                                 UiEcho(h, kEchoInfo,
@@ -1399,6 +1741,30 @@ LRESULT CALLBACK DetailProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     InvalidateRect(h, nullptr, FALSE);
                 }
                 KillTimer(h, kTimerEcho);
+                return 0;
+            }
+            if (w == kTimerDetailAnim) {
+                if (self && self->page() == kPageQuota && IsWindowVisible(h) && !IsIconic(h)) {
+                    g_detail_anim_sec = (double)(NowMono() - g_detail_anim_start) / 1000.0;
+                    if (!g_card_motion_on) InvalidateRect(h, nullptr, FALSE);
+                } else {
+                    SyncDetailAnimTimer(h, kPageDisplay);
+                }
+                return 0;
+            }
+            if (w == kTimerCardMotion) {
+                if (self && self->page() == kPageQuota && self->AppPtr() && IsWindowVisible(h) &&
+                    !IsIconic(h)) {
+                    if (g_detail_anim_start > 0)
+                        g_detail_anim_sec = (double)(NowMono() - g_detail_anim_start) / 1000.0;
+                    RECT content = CurrentQuotaContent(h, self->AppPtr(), self->page());
+                    if (!StepCardDragMotion(h, self->AppPtr(), content))
+                        SetCardMotionTimer(h, false);
+                    InvalidateRect(h, nullptr, FALSE);
+                } else {
+                    g_card_drag.ResetAll();
+                    SetCardMotionTimer(h, false);
+                }
                 return 0;
             }
             break;
@@ -1471,6 +1837,8 @@ void TrayUi::ShowDetail() {
     }
     InvalidateRect(detail_, nullptr, FALSE);
     SetForegroundWindow(detail_);
+    g_detail_anim_start = NowMono();
+    SyncDetailAnimTimer(detail_, page_);
     Log::WriteF(LogLevel::Info, "ui", "show detail: created=%d was_vis=%d animated=%d iconic=%d",
                 created ? 1 : 0, was_visible ? 1 : 0, animated ? 1 : 0, iconic ? 1 : 0);
 }
@@ -1510,9 +1878,8 @@ void TrayUi::RebuildPage() {
     g_hover = -1;
     g_card_hover = -1;
     g_slide_drag = 0;
-    g_drag_press_vis = -1;
-    g_drag_from = -1;
-    g_drag_target = -1;
+    g_card_drag.ResetAll();
+    SetCardMotionTimer(detail_, false);
     g_links.clear();
     DestroyChildren(detail_);
     g_draft.cfg = app_->Cfg();
@@ -1523,11 +1890,15 @@ void TrayUi::RebuildPage() {
     theme::ModernizeDialog(detail_);
     Relayout();
     UpdateDetailText();
+    SyncDetailAnimTimer(detail_, page_);
     InvalidateRect(detail_, nullptr, TRUE);
 }
 
 void TrayUi::CloseDetail() {
     if (!detail_) return;
+    SyncDetailAnimTimer(detail_, kPageDisplay);
+    g_card_drag.ResetAll();
+    SetCardMotionTimer(detail_, false);
     if (app_ && app_->IsArrangeMode()) app_->SetArrangeMode(false);
     Log::Write(LogLevel::Info, "ui", "close detail");
     if (theme::AnimationsEnabled() && IsWindowVisible(detail_))
@@ -1600,6 +1971,8 @@ void TrayUi::Relayout() {
 }
 
 void TrayUi::OnDetailClosed() {
+    SyncDetailAnimTimer(detail_, kPageDisplay);
+    SetCardMotionTimer(detail_, false);
     if (app_ && app_->IsArrangeMode()) app_->SetArrangeMode(false);
     g_insp.Close();
     detail_ = nullptr;
@@ -1607,9 +1980,7 @@ void TrayUi::OnDetailClosed() {
     g_pressed = -1;
     g_card_hover = -1;
     g_slide_drag = 0;
-    g_drag_press_vis = -1;
-    g_drag_from = -1;
-    g_drag_target = -1;
+    g_card_drag.ResetAll();
     g_tracked = false;
     g_links.clear();
     g_echo.text.clear();
@@ -1695,7 +2066,9 @@ bool TrayUi::OnCommand(int id, int code, HWND h) {
             }
             return true;
         case IDCANCEL:
-            if (app_ && app_->IsArrangeMode()) {
+            if (g_card_drag.Dragging()) {
+                FinishCardDrag(detail_, this, false);
+            } else if (app_ && app_->IsArrangeMode()) {
                 app_->SetArrangeMode(false);
                 UiEcho(h, kEchoOk, L"已退出定位模式");
                 InvalidateRect(h, nullptr, FALSE);

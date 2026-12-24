@@ -162,6 +162,15 @@ void Icon(HDC hdc, int id, const RECT& box, COLORREF color, int alpha, float str
             L(9, 6.5f, 9, 17.5f);
             L(15, 6.5f, 15, 17.5f);
             break;
+        case IcPlay: {
+            Gdiplus::PointF pts[3] = {
+                {X(8.0f), Y(6.0f)},
+                {X(18.5f), Y(12.0f)},
+                {X(8.0f), Y(18.0f)},
+            };
+            g.FillPolygon(&br, pts, 3);
+            break;
+        }
         case IcExternal:
             L(14, 5.5f, 18.5f, 5.5f);
             L(18.5f, 5.5f, 18.5f, 10);
@@ -170,6 +179,20 @@ void Icon(HDC hdc, int id, const RECT& box, COLORREF color, int alpha, float str
             L(6.5f, 7, 6.5f, 17.5f);
             L(6.5f, 17.5f, 17, 17.5f);
             L(17, 17.5f, 17, 13.5f);
+            break;
+        case IcStudio:
+            RR(4, 4.5f, 16, 15, 2.5f);
+            L(9.5f, 4.5f, 9.5f, 19.5f);
+            L(13.5f, 9.5f, 16.5f, 12.0f);
+            L(16.5f, 12.0f, 13.5f, 14.5f);
+            break;
+        case IcCalendar:
+            RR(4, 5.5f, 16, 14.5f, 2.2f);
+            L(8.5f, 3.5f, 8.5f, 7.0f);
+            L(15.5f, 3.5f, 15.5f, 7.0f);
+            L(4, 10.5f, 20, 10.5f);
+            Idot(9.0f, 14.8f, 1.15f);
+            Idot(15.0f, 14.8f, 1.15f);
             break;
         case IcMove:
             L(12, 4, 12, 20); L(4, 12, 20, 12);

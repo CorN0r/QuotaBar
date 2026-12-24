@@ -247,13 +247,18 @@ void Scheduler::StartFetch(ProviderSched& s, const AccountConfig& acc, int64_t n
                            bool manual) {
     const ProviderOps& ops = ProviderOpsOf(acc.type); // 组请求/平台 id/解析器全查分派表
     ProviderRequest req;
-    // 本机 hub 类的基址随 hub 重启变化,由宿主现场解析（其余类型传空 = 固定地址）
-    req.spec = ops.build_request(host_->GetEndpointBase(acc));
+    // 本机 hub 类的基址随 hub 重启变化,由宿主现场解析（其余类型传空 = 固定地址）；
+    // 若该凭证版本曾因 403 回退备用端点（OpenRouter 普通 Key → /api/v1/key），直接走备用端点
+    const bool use_fb = ops.build_fallback_request && s.use_fallback_endpoint &&
+                        s.fallback_cred_rev == acc.cred_rev;
+    const std::string base_url = host_->GetEndpointBase(acc);
+    req.spec = use_fb ? ops.build_fallback_request(base_url) : ops.build_request(base_url);
     std::string key = host_->GetKey(acc);
     if (key.empty()) {
         if (ops.local_hub) {
             // hub 未运行（无存活描述文件）：不是凭证问题——不计失败、不走长退避;快照转
-            // 「未运行」并短周期重探（hub 随时可能被用户启动）。暂停态保留「已暂停」。
+            // 「未运行」并短周期重探（hub 随时可能被用户启动）。特意保留上次成功的
+            // windows / last_success_at_utc，供 UI 离线常驻展示旧值并标 †。暂停态保留「已暂停」。
             s.consecutive_failures = 0;
             ScheduleProvider(s, now_mono + kHubReprobeSec * kMs);
             ProviderSnapshot* hs = host_->FindSnap(acc.id);
@@ -334,9 +339,24 @@ ManualKick Scheduler::RequestManual(const std::string& account_id, int* retry_af
         return ManualKick::RateLimited;
     }
     // 暂停时手动刷新：允许一次，但保持暂停调度（不安排 next_fetch）
-    // 本机 hub 未运行：如实回绝,不谎报「已开始刷新」
-    if (ProviderOpsOf(acc->type).local_hub && host_->GetKey(*acc).empty())
+    // 本机 hub 未运行：如实回绝,不谎报「已开始刷新」；同时对齐为「未运行」（保留上次成功快照）
+    // 并缩短至 60s 重探，避免用户关掉 Antigravity 后手动刷新仍滞留在「正常」长达一个轮询周期
+    if (ProviderOpsOf(acc->type).local_hub && host_->GetKey(*acc).empty()) {
+        s->consecutive_failures = 0;
+        if (!host_->Cfg().query.pause &&
+            (!s->next_fetch_mono || s->next_fetch_mono > now + kHubReprobeSec * kMs)) {
+            ScheduleProvider(*s, now + kHubReprobeSec * kMs);
+            RescheduleTimer();
+        }
+        if (snap->status != FetchStatus::Unconfigured && snap->status != FetchStatus::Paused) {
+            snap->status = FetchStatus::Unconfigured;
+            snap->http_status = 0;
+            snap->error_text.clear();
+            Log::Write(LogLevel::Info, "fetch", acc->id + " 本机 hub 未运行，转入重探");
+            host_->OnSnapshotsChanged(false);
+        }
         return ManualKick::SourceOffline;
+    }
     StartFetch(*s, *acc, now, true);
     return ManualKick::Started;
 }
@@ -536,6 +556,25 @@ void Scheduler::OnResponse(HttpResponse&& r) {
         }
         case 401:
         case 403:
+            // OpenRouter 等双端点平台：主端点（/api/v1/credits，需 Management Key）遇 HTTP 403 时
+            // 自动切至备用端点（/api/v1/key，普通 Key 可读），按当前 cred_rev 记住，后续轮询不再发 403；
+            // 仅限真实 HTTP 403（非 401/信封失败）且尚未切至备用端点，杜绝死循环。
+            if (status == 403 && !envelope && ops && ops->build_fallback_request &&
+                !(s.use_fallback_endpoint && s.fallback_cred_rev == acc->cred_rev)) {
+                s.use_fallback_endpoint = true;
+                s.fallback_cred_rev = acc->cred_rev;
+                s.stopped = false;
+                s.consecutive_failures = 0;
+                Log::Write(LogLevel::Info, "fetch", acc->id + " 主端点 403，自动回退备用端点");
+                if (http_) {
+                    StartFetch(s, *acc, now, false);
+                } else {
+                    snap->status = FetchStatus::Fetching;
+                    if (!cfg.query.pause) ScheduleProvider(s, now + kMs);
+                    RescheduleTimer();
+                }
+                return;
+            }
             s.stopped = !local_hub; // 停止该账户自动重试，等待用户修改设置
             s.consecutive_failures = 0;
             snap->status = FetchStatus::AuthError;
@@ -660,6 +699,8 @@ void Scheduler::OnAccountChanged(const std::string& account_id) {
     s->rate_limited_until_mono = 0;
     s->next_fetch_mono = 0;
     s->reset_poll = ResetPollState{};
+    s->use_fallback_endpoint = false;
+    s->fallback_cred_rev = 0;
     const AccountConfig* acc = host_->Cfg().FindAccount(account_id);
     ProviderSnapshot* snap = host_->FindSnap(account_id);
     if (!acc || !snap) return;
@@ -779,6 +820,12 @@ int64_t Scheduler::NextDeadlineMono() const {
 int64_t Scheduler::NextDeadlineMs() const {
     const int64_t best = NextDeadlineMono();
     return best ? best - NowMono() : -1;
+}
+
+bool Scheduler::UsingFallbackEndpoint(const std::string& account_id) const {
+    for (const auto& s : sched_)
+        if (s.account_id == account_id) return s.use_fallback_endpoint;
+    return false;
 }
 
 } // namespace qb

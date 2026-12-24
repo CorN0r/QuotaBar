@@ -176,22 +176,43 @@ QuotaLayout ComputeQuotaLayout(const QuotaPageIn& in, const RECT& content, int d
         i = j + 1;
     }
 
-    // ---- 底部「已暂停监控」紧凑折叠区 ----
+    // ---- 「已暂停监控」区：2 列奇数活跃卡时自然填入右下角空位，彻底消除网格黑洞 ----
     if (!L.paused_idx.empty()) {
-        if (n > 0) ry += LS(2);
-        const int ptop = ry;
-        int py = ptop + LS(32);
-        for (size_t j = 0; j < L.paused_idx.size(); ++j) {
-            RECT row{x0 + LS(10), py, content.right - LS(10), py + LS(40)};
-            L.paused_rows.push_back(row);
-            RECT del = RC(row.right - LS(10) - LS(28), row.top + LS(6), LS(28), LS(28));
-            RECT res = RC(del.left - LS(8) - LS(96), row.top + LS(6), LS(96), LS(28));
-            L.paused_del.push_back(del);
-            L.paused_resume.push_back(res);
-            py += LS(40) + LS(6);
+        const bool slot_right_bottom = (L.cols == 2 && (n % 2 == 1));
+        if (slot_right_bottom) {
+            const int pleft = x0 + card_w + gap;
+            const int pright = content.right;
+            const int ptop = L.cards.back().top;
+            int py = ptop + LS(50);
+            for (size_t j = 0; j < L.paused_idx.size(); ++j) {
+                RECT row{pleft + LS(14), py, pright - LS(14), py + LS(40)};
+                L.paused_rows.push_back(row);
+                RECT del = RC(row.right - LS(8) - LS(26), row.top + LS(7), LS(26), LS(26));
+                RECT res = RC(del.left - LS(6) - LS(64), row.top + LS(7), LS(64), LS(26));
+                L.paused_del.push_back(del);
+                L.paused_resume.push_back(res);
+                py += LS(40) + LS(8);
+            }
+            const int pbot = std::max((int)L.cards.back().bottom, py + LS(8));
+            L.paused_box = RECT{pleft, ptop, pright, pbot};
+            L.cards.back().bottom = pbot;
+            ry = pbot + LS(12);
+        } else {
+            if (n > 0) ry += LS(2);
+            const int ptop = ry;
+            int py = ptop + LS(36);
+            for (size_t j = 0; j < L.paused_idx.size(); ++j) {
+                RECT row{x0 + LS(12), py, content.right - LS(12), py + LS(40)};
+                L.paused_rows.push_back(row);
+                RECT del = RC(row.right - LS(10) - LS(28), row.top + LS(6), LS(28), LS(28));
+                RECT res = RC(del.left - LS(8) - LS(88), row.top + LS(6), LS(88), LS(28));
+                L.paused_del.push_back(del);
+                L.paused_resume.push_back(res);
+                py += LS(40) + LS(6);
+            }
+            L.paused_box = RECT{x0, ptop, content.right, py + LS(8)};
+            ry = L.paused_box.bottom + LS(12);
         }
-        L.paused_box = RECT{x0, ptop, content.right, py + LS(6)};
-        ry = L.paused_box.bottom + LS(12);
     }
 
     L.content_bottom = ry;

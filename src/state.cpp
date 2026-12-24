@@ -125,6 +125,15 @@ std::string SnapshotJson::Dump(const ProviderSnapshot& s) {
         bo.emplace_back("granted_raw", JsonValue::MakeString(b.granted_raw));
         bo.emplace_back("has_topped", JsonValue::MakeBool(b.has_topped));
         bo.emplace_back("topped_raw", JsonValue::MakeString(b.topped_raw));
+        if (!b.kind.empty()) bo.emplace_back("kind", JsonValue::MakeString(b.kind));
+        if (!b.spend_daily_raw.empty())
+            bo.emplace_back("spend_daily_raw", JsonValue::MakeString(b.spend_daily_raw));
+        if (!b.spend_weekly_raw.empty())
+            bo.emplace_back("spend_weekly_raw", JsonValue::MakeString(b.spend_weekly_raw));
+        if (!b.spend_monthly_raw.empty())
+            bo.emplace_back("spend_monthly_raw", JsonValue::MakeString(b.spend_monthly_raw));
+        if (!b.spend_total_raw.empty())
+            bo.emplace_back("spend_total_raw", JsonValue::MakeString(b.spend_total_raw));
         if (b.is_available.has_value())
             bo.emplace_back("is_available", JsonValue::MakeBool(*b.is_available));
         bo.emplace_back("availability_invalid", JsonValue::MakeBool(b.availability_invalid));
@@ -182,6 +191,11 @@ bool SnapshotJson::Parse(const std::string& text, ProviderSnapshot& out) {
         b.granted_raw = jb.Find("granted_raw").AsString();
         b.has_topped = jb.Find("has_topped").AsBool();
         b.topped_raw = jb.Find("topped_raw").AsString();
+        b.kind = jb.Find("kind").AsString();
+        b.spend_daily_raw = jb.Find("spend_daily_raw").AsString();
+        b.spend_weekly_raw = jb.Find("spend_weekly_raw").AsString();
+        b.spend_monthly_raw = jb.Find("spend_monthly_raw").AsString();
+        b.spend_total_raw = jb.Find("spend_total_raw").AsString();
         const JsonValue& av = jb.Find("is_available");
         if (av.IsBool()) b.is_available = av.AsBool();
         b.availability_invalid = jb.Find("availability_invalid").AsBool();
@@ -205,6 +219,7 @@ bool IsWindowStale(const QuotaWindow& w, const ProviderSnapshot& snap, int inter
         return false; // 与平台级成功同批
     }
     if (snap.from_cache) return true;
+    if (snap.status == FetchStatus::Unconfigured) return true; // 本机 hub 未运行：保留的旧值即刻标 †
     if (w.observed_mono <= 0) return true;
     return (now_mono - w.observed_mono) > 2LL * interval_sec * 1000;
 }
@@ -261,6 +276,7 @@ const QuotaWindow* FindDisplayWindow(const ProviderSnapshot& s, const std::strin
 struct PercentLineCopy {
     const wchar_t* unconfigured; // 未配置态："待配置" / "未运行"
     const wchar_t* auth_warn;    // 凭证/连接告警（无旧值时独立成段，有旧值时作尾注）
+    bool retain_when_unconfigured = false; // 本机 hub 未运行时保留上次成功快照（无历史仍显 unconfigured）
 };
 void AppendKeyedPercentLine(std::vector<DisplaySegment>& line, const ProviderSnapshot& s,
                             const DisplayOptions& opt, int low_thr, const char* const* keys,
@@ -268,7 +284,8 @@ void AppendKeyedPercentLine(std::vector<DisplaySegment>& line, const ProviderSna
                             int interval_sec) {
     const COLORREF base = opt.dark_text ? RGB(16, 16, 16) : RGB(255, 255, 255);
     auto warn = [&]() { return WarnColor(opt, base); };
-    if (s.status == FetchStatus::Unconfigured) {
+    if (s.status == FetchStatus::Unconfigured &&
+        (!copy.retain_when_unconfigured || s.last_success_at_utc == 0)) {
         line.push_back({copy.unconfigured, base});
         return;
     }
@@ -288,6 +305,9 @@ void AppendKeyedPercentLine(std::vector<DisplaySegment>& line, const ProviderSna
     }
     if (shown.empty()) {
         switch (s.status) {
+            case FetchStatus::Unconfigured:
+                line.push_back({copy.unconfigured, base});
+                break;
             case FetchStatus::AuthError:
                 line.push_back({copy.auth_warn, warn()});
                 break;
@@ -652,10 +672,79 @@ static std::vector<DisplaySegment> BuildAccountLine(const AccountView& av,
         }
         case AccountType::Antigravity: {
             // 本机 hub：Gemini 池 5h/周比例窗口（Claude&GPT 池只进详情）。
-            // 「未配置」在这里 = Antigravity 未运行（无 Key 可填,hub 启动后自动连接）
+            // 「未配置」在这里 = Antigravity 未运行；有上次成功快照时保留显示并标旧数据 †
             static const char* akeys[] = {"ag_5h", "ag_week"};
             AppendKeyedPercentLine(line, s, opt, low_thr, akeys, 2,
-                                   {L"未运行", L"连接失效"}, now_mono, interval_sec);
+                                   {L"未运行", L"连接失效", true}, now_mono, interval_sec);
+            break;
+        }
+        case AccountType::OpenRouter: {
+            if (s.status == FetchStatus::Unconfigured) {
+                line.push_back({L"待配置", base});
+                break;
+            }
+            if (s.status == FetchStatus::AuthError && s.last_success_at_utc == 0) {
+                line.push_back({L"需更新密钥", warn()});
+                break;
+            }
+            if (s.last_success_at_utc == 0 && s.status == FetchStatus::Fetching) {
+                line.push_back({L"查询中", base});
+                break;
+            }
+            const MoneyBalance* primary = PrimaryBalance(s.balances);
+            if (!primary) {
+                if (const QuotaWindow* fw = s.FindWindow("or_free_day");
+                    fw && fw->availability == Availability::Known && fw->has_remaining &&
+                    fw->has_limit) {
+                    wchar_t fbuf[40];
+                    swprintf_s(fbuf, L"免费 %.0f/%.0f", fw->remaining, fw->limit);
+                    line.push_back(
+                        {fbuf, ValueColor(opt, base, LowPercent(*fw, low_thr),
+                                          fw->remaining_percent == 0 && !fw->tiny_positive)});
+                    if (s.status == FetchStatus::AuthError)
+                        line.push_back({L" · 需更新密钥", warn()});
+                    else if (s.status == FetchStatus::Paused)
+                        line.push_back({std::wstring(1, kPauseMark), base});
+                    else if (IsWindowStale(*fw, s, interval_sec, now_mono))
+                        line.push_back({std::wstring(1, kStaleMark), base});
+                } else if (s.status == FetchStatus::AuthError) {
+                    line.push_back({L"需更新密钥", warn()});
+                } else if (s.status == FetchStatus::Paused) {
+                    line.push_back({L"已暂停", base});
+                } else if (s.status == FetchStatus::ProtocolError) {
+                    line.push_back({L"接口变化", warn()});
+                } else {
+                    line.push_back({L"未提供", base});
+                }
+            } else {
+                Decimal d = ParseDecimal(primary->total_raw);
+                std::wstring money = Utf8ToWide(FormatMoney(d, primary->currency));
+                if (primary->kind == "spend") {
+                    line.push_back(
+                        {!primary->spend_monthly_raw.empty() ? L"月用 " : L"已用 ", base});
+                    line.push_back({money, base});
+                } else {
+                    bool low = false, empty = false;
+                    Decimal zero{};
+                    zero.valid = true;
+                    const double eff = EffectiveLowCny(a, opt.low_money_cny);
+                    if (eff >= 0.0) {
+                        char thr_buf[32];
+                        sprintf_s(thr_buf, "%.2f", eff);
+                        Decimal thr = ParseDecimal(thr_buf);
+                        low = primary->has_total && CompareDecimal(d, thr) <= 0 &&
+                              CompareDecimal(d, zero) > 0;
+                    }
+                    empty = primary->has_total && CompareDecimal(d, zero) <= 0;
+                    line.push_back({money, ValueColor(opt, base, low, empty)});
+                }
+                if (s.status == FetchStatus::AuthError)
+                    line.push_back({L" · 需更新密钥", warn()});
+                else if (s.status == FetchStatus::Paused)
+                    line.push_back({std::wstring(1, kPauseMark), base});
+                else if (IsBalanceStale(*primary, s, interval_sec, now_mono))
+                    line.push_back({std::wstring(1, kStaleMark), base});
+            }
             break;
         }
     }
@@ -689,15 +778,42 @@ DisplayModel BuildDisplayModel(const std::vector<AccountView>& accounts,
     return model;
 }
 
+// 主窗口（趋势/速率/悬停口径）：与 BuildDetailCards 行序 key1/key2 一致
+static void PrimaryWindowKeys(AccountType t, const char** k1, const char** k2) {
+    switch (t) {
+        case AccountType::Codex: *k1 = "codex_5h"; *k2 = "codex_7d"; break;
+        case AccountType::Glm: *k1 = "glm_5h"; *k2 = "glm_week"; break;
+        case AccountType::Antigravity: *k1 = "ag_5h"; *k2 = "ag_week"; break;
+        default: *k1 = "kimi_rolling"; *k2 = "kimi_weekly"; break;
+    }
+}
+
 std::vector<EmbedRowItem> BuildEmbedItems(const std::vector<AccountView>& accounts,
                                           const DisplayOptions& opt, int64_t now_unix,
                                           int64_t now_mono, int interval_sec) {
     // 两行语义：首段=别名前缀段，其余=值段（" · "压"·"、窗口标签去"余"）
     DisplayOptions o = opt;
     o.two_lines = true;
-    (void)now_unix;
     std::vector<EmbedRowItem> out;
     COLORREF base = opt.dark_text ? RGB(16, 16, 16) : RGB(255, 255, 255);
+    auto is_long_win = [](const QuotaWindow& w) {
+        if (w.period_kind == PeriodKind::Weekly || w.period_kind == PeriodKind::Monthly) return true;
+        if (w.duration_seconds >= 3LL * 86400) return true;
+        const std::string& k = w.stable_key;
+        return k.find("week") != std::string::npos || k.find("7d") != std::string::npos ||
+               k.find("month") != std::string::npos;
+    };
+    auto short_win_label = [](const QuotaWindow& w) -> std::wstring {
+        if (w.stable_key == "ag_5h") return L"Gemini 5h";
+        if (w.stable_key == "ag_week") return L"Gemini 7d";
+        if (w.stable_key == "ag_3p_5h") return L"Claude/GPT 5h";
+        if (w.stable_key == "ag_3p_week") return L"Claude/GPT 7d";
+        std::string lb = w.label;
+        const char kYu[] = "\xE4\xBD\x99";
+        if (lb.size() >= 3 && lb.compare(lb.size() - 3, 3, kYu) == 0) lb.resize(lb.size() - 3);
+        if (lb.empty()) return L"周期";
+        return Utf8ToWide(lb);
+    };
     for (const auto& av : accounts) {
         if (!av.cfg || !av.snap) continue;
         const auto line = BuildAccountLine(av, o, now_mono, interval_sec);
@@ -715,7 +831,8 @@ std::vector<EmbedRowItem> BuildEmbedItems(const std::vector<AccountView>& accoun
             // 浮窗模式空间充裕,保持" · "不动(用户拍板 2026-09-12)
             if (s2.text == L" · ") s2.text = L"·";
             if (!opt.embed_show_windows) {
-                // 窗口标签关闭：纯标签段（"5h余 "）整段丢弃，合并段（"5h余 70%"）剥成"70%"
+                // 窗口标签关闭：纯标签段（"5h余 "/"月用 "/"已用 "）整段丢弃，合并段（"5h余 70%"）剥成"70%"
+                if (s2.text == L"月用 " || s2.text == L"已用 ") continue;
                 const size_t rp = s2.text.find(L"余 ");
                 if (rp != std::wstring::npos) {
                     if (rp + 2 >= s2.text.size()) continue; // 纯标签段：丢弃
@@ -733,6 +850,68 @@ std::vector<EmbedRowItem> BuildEmbedItems(const std::vector<AccountView>& accoun
                 }
             }
             it.values.push_back(std::move(s2));
+        }
+        // 任务栏悬停重置倒计时 & 「即将重置」轻视觉判定（周窗 ≤24h / 5h 短窗 ≤30m）
+        if (av.snap->status != FetchStatus::Unconfigured &&
+            av.snap->status != FetchStatus::Paused) {
+            std::vector<const QuotaWindow*> tip_wins;
+            auto push_key = [&](const char* key) {
+                if (!key) return;
+                const std::string kp = std::string(key) + "_";
+                for (const auto& w : av.snap->windows) {
+                    if (w.availability != Availability::Known || w.remaining_percent < 0) continue;
+                    if (w.stable_key == key || StartsWith(w.stable_key, kp)) {
+                        tip_wins.push_back(&w);
+                        return;
+                    }
+                }
+            };
+            const char *k1 = nullptr, *k2 = nullptr;
+            PrimaryWindowKeys(av.cfg->type, &k1, &k2);
+            push_key(k1);
+            push_key(k2);
+            if (av.cfg->type == AccountType::Antigravity) {
+                push_key("ag_3p_5h");
+                push_key("ag_3p_week");
+            }
+            if (tip_wins.empty()) {
+                for (const auto& w : av.snap->windows) {
+                    if (w.availability == Availability::Known && w.remaining_percent >= 0 &&
+                        w.has_reset) {
+                        tip_wins.push_back(&w);
+                        if (tip_wins.size() >= 2) break;
+                    }
+                }
+            }
+            for (const QuotaWindow* pw : tip_wins) {
+                const bool long_w = is_long_win(*pw);
+                std::wstring row_s = short_win_label(*pw) + L" · ";
+                if (pw->has_reset && now_unix > 0 && pw->reset_at_utc > now_unix) {
+                    const int64_t left = pw->reset_at_utc - now_unix;
+                    if (long_w && left <= 24LL * 3600) {
+                        it.weekly_reset_soon = true;
+                        it.reset_soon = true;
+                    } else if (!long_w && left <= 30LL * 60) {
+                        it.reset_soon = true;
+                    }
+                    row_s += Utf8ToWide(FormatRemainingZh(left, left <= 6LL * 3600)) + L"后重置";
+                } else if (pw->has_reset && now_unix > 0 && pw->reset_at_utc <= now_unix) {
+                    row_s += L"即将刷新";
+                    it.reset_soon = true;
+                } else {
+                    row_s += L"满额未计时";
+                }
+                if (pw->remaining_percent == 0 && !pw->tiny_positive) {
+                    row_s += L"（已耗尽）";
+                } else if (pw->tiny_positive) {
+                    row_s += L"（余 <1%）";
+                } else {
+                    row_s += L"（余 " + std::to_wstring(pw->remaining_percent) + L"%）";
+                }
+                if (!it.reset_tip.empty()) it.reset_tip += L"\n";
+                it.reset_tip += row_s;
+            }
+            if (it.reset_soon) it.reset_badge = L"即将重置";
         }
         out.push_back(std::move(it));
     }
@@ -791,7 +970,8 @@ std::vector<RingItem> BuildRingItems(const std::vector<AccountView>& accounts,
         it.accent = brand(a.type);
         it.value_color = base;
         it.track_color = track;
-        if (s.status == FetchStatus::Unconfigured) {
+        const bool retain_unconf = ProviderOpsOf(a.type).local_hub && s.last_success_at_utc > 0;
+        if (s.status == FetchStatus::Unconfigured && !retain_unconf) {
             it.unconfigured = true;
             it.accent = gray;
             it.center = L"—";
@@ -810,7 +990,11 @@ std::vector<RingItem> BuildRingItems(const std::vector<AccountView>& accounts,
         const QuotaWindow* w = FindDisplayWindow(s, key1);
         if (!w) w = FindDisplayWindow(s, key2);
         if (!w) {
-            if (s.status == FetchStatus::AuthError) {
+            if (s.status == FetchStatus::Unconfigured) {
+                it.unconfigured = true;
+                it.accent = gray;
+                it.center = L"—";
+            } else if (s.status == FetchStatus::AuthError) {
                 it.center = L"!";
                 it.low = true;
                 it.value_color = pick(true, false);
@@ -920,6 +1104,85 @@ std::vector<RingItem> BuildRingItems(const std::vector<AccountView>& accounts,
                 out.push_back(std::move(it));
                 break;
             }
+            case AccountType::OpenRouter: {
+                const ProviderSnapshot& s = *av.snap;
+                const AccountConfig& a = *av.cfg;
+                RingItem it;
+                std::wstring alias =
+                    Utf8ToWide(a.alias.empty() ? ProviderDefaultAlias(a.type) : a.alias);
+                it.badge = alias.empty() ? ProviderBadgeOf(a.type) : alias.front();
+                it.type = a.type;
+                it.accent = brand(a.type);
+                it.value_color = base;
+                it.track_color = track;
+                if (s.status == FetchStatus::Unconfigured) {
+                    it.unconfigured = true;
+                    it.accent = gray;
+                    it.center = L"—";
+                } else if (s.status == FetchStatus::AuthError && s.last_success_at_utc == 0) {
+                    it.center = L"!";
+                    it.low = true;
+                    it.value_color = pick(true, false);
+                } else if (s.last_success_at_utc == 0 && s.status == FetchStatus::Fetching) {
+                    it.center = L"…";
+                } else {
+                    const MoneyBalance* primary = PrimaryBalance(s.balances);
+                    if (!primary) {
+                        if (s.status == FetchStatus::Paused) {
+                            it.paused = true;
+                            it.center = L"—";
+                        } else {
+                            it.center = L"?";
+                        }
+                    } else {
+                        Decimal d = ParseDecimal(primary->total_raw);
+                        std::wstring money = Utf8ToWide(FormatMoney(d, primary->currency));
+                        if (money.size() > 5) {
+                            std::wstring sym;
+                            for (wchar_t ch : money) {
+                                if ((ch >= L'0' && ch <= L'9') || ch == L'-') break;
+                                sym += ch;
+                            }
+                            money = sym + Utf8ToWide(DecimalToString(Rescale(d, 0), 0));
+                        }
+                        it.center = money;
+                        if (primary->kind == "spend") {
+                            it.full_ring = true;
+                        } else {
+                            const QuotaWindow* bw = s.FindWindow("or_budget");
+                            if (primary->kind == "budget" && bw &&
+                                bw->availability == Availability::Known &&
+                                bw->remaining_percent >= 0) {
+                                it.arc_percent =
+                                    bw->tiny_positive ? 1 : std::max(0, (int)bw->remaining_percent);
+                                it.full_ring = false;
+                            } else {
+                                it.full_ring = true;
+                            }
+                            Decimal zero{};
+                            zero.valid = true;
+                            const double eff = EffectiveLowCny(a, opt.low_money_cny);
+                            if (eff >= 0.0) {
+                                char thr_buf[32];
+                                sprintf_s(thr_buf, "%.2f", eff);
+                                Decimal thr = ParseDecimal(thr_buf);
+                                it.low = primary->has_total && CompareDecimal(d, thr) <= 0 &&
+                                         CompareDecimal(d, zero) > 0;
+                            }
+                            it.empty = primary->has_total && CompareDecimal(d, zero) <= 0;
+                        }
+                        it.value_color = pick(it.low, it.empty);
+                        it.stale = IsBalanceStale(*primary, s, interval_sec, now_mono);
+                        if (s.status == FetchStatus::AuthError) {
+                            it.low = true;
+                            it.value_color = pick(true, false);
+                        }
+                        if (s.status == FetchStatus::Paused) it.paused = true;
+                    }
+                }
+                out.push_back(std::move(it));
+                break;
+            }
         }
     }
     return out;
@@ -933,16 +1196,6 @@ constexpr size_t kHistMaxSamples = 2000;
 // 去重：与尾样本同值且间隔 <10 分钟不重复记录（同速率下 history.json 不随查询频率膨胀）
 constexpr int64_t kHistDedupSec = 10 * 60;
 
-// 主窗口（趋势/速率口径）：与 BuildDetailCards 行序 key1/key2 一致
-void PrimaryWindowKeys(AccountType t, const char** k1, const char** k2) {
-    switch (t) {
-        case AccountType::Codex: *k1 = "codex_5h"; *k2 = "codex_7d"; break;
-        case AccountType::Glm: *k1 = "glm_5h"; *k2 = "glm_week"; break;
-        case AccountType::Antigravity: *k1 = "ag_5h"; *k2 = "ag_week"; break;
-        default: *k1 = "kimi_rolling"; *k2 = "kimi_weekly"; break;
-    }
-}
-
 // 十进制 → double（仅趋势绘图/速率拟合；金额业务口径仍走 Decimal）
 double DecimalToDouble(const Decimal& d) {
     if (!d.valid) return 0.0;
@@ -951,22 +1204,38 @@ double DecimalToDouble(const Decimal& d) {
     return d.neg ? -v : v;
 }
 
-// 非负十进制减法（今日消耗用；任一 invalid → invalid）
-Decimal SubNonNegDecimal(const Decimal& a, const Decimal& b) {
+// 有符号十进制减法（a - b；任一 invalid → invalid）
+Decimal SubSignedDecimal(const Decimal& a, const Decimal& b) {
+    if (!a.valid || !b.valid) return Decimal{};
+    int32_t s = MaxScale(a, b);
+    Decimal x = Rescale(a, s), y = Rescale(b, s);
+    int64_t xv = x.neg ? -x.unit : x.unit;
+    int64_t yv = y.neg ? -y.unit : y.unit;
+    int64_t dv = xv - yv;
+    Decimal r;
+    r.scale = s;
+    r.neg = dv < 0;
+    r.unit = dv < 0 ? -dv : dv;
+    r.valid = true;
+    return r;
+}
+
+// 非负十进制加法（消耗/充值累加用；任一 invalid → invalid）
+Decimal AddNonNegDecimal(const Decimal& a, const Decimal& b) {
     if (!a.valid || !b.valid) return Decimal{};
     int32_t s = MaxScale(a, b);
     Decimal x = Rescale(a, s), y = Rescale(b, s);
     Decimal r;
     r.scale = s;
+    r.neg = false;
+    r.unit = x.unit + y.unit;
     r.valid = true;
-    if (x.unit >= y.unit) {
-        r.unit = x.unit - y.unit;
-        r.neg = false;
-    } else {
-        r.unit = y.unit - x.unit;
-        r.neg = true;
-    }
     return r;
+}
+
+// 非负十进制减法（今日消耗用；任一 invalid → invalid）
+Decimal SubNonNegDecimal(const Decimal& a, const Decimal& b) {
+    return SubSignedDecimal(a, b);
 }
 
 // 卡片趋势带填充（BuildDetailCards 末段调用；hist 为空 = 功能关闭态全空）
@@ -977,7 +1246,7 @@ void FillCardTrend(DetailCard& c, const AccountConfig& a, int64_t now_unix,
     if (!h) return;
     // 选取序列：百分比账户按主窗口 key（找不到退回任意 ≥2 样本序列）；金额账户用余额
     const WindowHistory* wh = nullptr;
-    if (a.type != AccountType::Deepseek) {
+    if (!ProviderIsMoneyAccount(a.type)) {
         const char *k1 = nullptr, *k2 = nullptr;
         PrimaryWindowKeys(a.type, &k1, &k2);
         auto match = [&](const WindowHistory& w, const char* key) {
@@ -995,7 +1264,7 @@ void FillCardTrend(DetailCard& c, const AccountConfig& a, int64_t now_unix,
     }
     const std::vector<UsageSample>* pct_series = wh ? &wh->samples : nullptr;
     const std::vector<BalanceSample>* bal_series =
-        (a.type == AccountType::Deepseek && h->balance.samples.size() >= 2)
+        (ProviderIsMoneyAccount(a.type) && h->balance.samples.size() >= 2)
             ? &h->balance.samples
             : nullptr;
     if (!pct_series && !bal_series) return;
@@ -1038,10 +1307,12 @@ void FillCardTrend(DetailCard& c, const AccountConfig& a, int64_t now_unix,
                 proxy.push_back({bal_series->at(i).t_utc, 0});
             c.trend_span = span_text(proxy, 0);
         }
-        std::string spend;
-        if (TodaySpend(h->balance, now_unix, spend)) {
-            Decimal d = ParseDecimal(spend);
-            c.spend_text = L"今日消耗 " + Utf8ToWide(FormatMoney(d, h->balance.currency));
+        if (c.spend_text.empty()) {
+            std::string spend;
+            if (TodaySpend(h->balance, now_unix, spend)) {
+                Decimal d = ParseDecimal(spend);
+                c.spend_text = L"今日消耗 " + Utf8ToWide(FormatMoney(d, h->balance.currency));
+            }
         }
     }
 }
@@ -1049,7 +1320,7 @@ void FillCardTrend(DetailCard& c, const AccountConfig& a, int64_t now_unix,
 // 续航赛跑结论填充（P0.1：结合主窗口实时余量、重置倒计时与历史消耗速率）
 void FillCardRunway(DetailCard& c, const AccountConfig& a, const ProviderSnapshot& s,
                     int64_t now_unix, const UsageHistory* hist) {
-    if (a.type == AccountType::Deepseek || s.status == FetchStatus::Unconfigured) return;
+    if (ProviderIsMoneyAccount(a.type) || s.status == FetchStatus::Unconfigured) return;
     const char *k1 = nullptr, *k2 = nullptr;
     PrimaryWindowKeys(a.type, &k1, &k2);
     auto find_win = [&](const char* key) -> const QuotaWindow* {
@@ -1197,6 +1468,23 @@ std::vector<DetailCard> BuildDetailCards(const std::vector<AccountView>& account
             r.ring_percent = w.tiny_positive ? 1.0f : (float)w.remaining_percent;
         }
         r.reset_text = reset_short(w);
+        if (w.has_reset && w.reset_at_utc > now_unix) {
+            r.reset_left_sec = w.reset_at_utc - now_unix;
+            int64_t dur = w.duration_seconds;
+            if (dur <= 0) {
+                if (w.stable_key == "codex_5h" || w.stable_key == "glm_5h" ||
+                    w.stable_key == "ag_5h" || StartsWith(w.stable_key, "kimi_rolling")) {
+                    dur = 5LL * 3600;
+                } else if (w.stable_key == "codex_7d" || w.stable_key == "glm_week" ||
+                           w.stable_key == "ag_week" || w.stable_key == "kimi_weekly") {
+                    dur = 7LL * 86400;
+                }
+            }
+            if (dur > 0) {
+                const float tp = 100.0f * (float)r.reset_left_sec / (float)dur;
+                r.time_left_pct = std::clamp(tp, 0.0f, 100.0f);
+            }
+        }
         if (IsWindowStale(w, s, interval_sec, now_mono)) r.reset_text += L" · 旧数据";
         if (s.status == FetchStatus::AuthError && r.tone == DetailTone::Neutral)
             r.tone = DetailTone::Warn; // 有旧值但凭证失效：琥珀提示（与圆环同语义）
@@ -1395,8 +1683,10 @@ std::vector<DetailCard> BuildDetailCards(const std::vector<AccountView>& account
                 break;
             }
             case AccountType::Antigravity: {
-                // 「未配置」= hub 未运行（无 Key 可填）:给出可行动引导
-                if (s.status == FetchStatus::Unconfigured) {
+                // 「未配置」= hub 未运行（无 Key 可填）：从未连通过给启动引导；有上次缓存时
+                // 保留主池/次级池数值与重置倒计时，状态标「未运行」（柔和态，不误报网络异常）
+                if (s.status == FetchStatus::Unconfigured &&
+                    (s.last_success_at_utc == 0 || s.windows.empty())) {
                     c.unconfigured = true;
                     c.status_text = L"未运行";
                     // 行动在前:数值区提示只有一行宽,chip 已说明状态,重复的前缀会把可操作信息挤到省略号后
@@ -1404,9 +1694,16 @@ std::vector<DetailCard> BuildDetailCards(const std::vector<AccountView>& account
                              L"（免填 Key，经本机 hub 只读查询）。";
                 } else {
                     fill_status(c, s);
+                    if (s.status == FetchStatus::Unconfigured) {
+                        c.status_text = L"未运行";
+                        c.status_tone = DetailTone::Muted;
+                    }
                     push_ordered_rows(c, s, "ag_5h", "ag_week", 2); // 数值区只放 Gemini 池两窗
                     std::vector<std::wstring> notes;
-                    if (!s.error_text.empty()) {
+                    if (s.status == FetchStatus::Unconfigured) {
+                        notes.push_back(
+                            L"Antigravity 未运行，当前显示上次缓存；启动后自动恢复实时刷新");
+                    } else if (!s.error_text.empty()) {
                         notes.push_back(Utf8ToWide(s.error_text));
                     } else if (s.status == FetchStatus::AuthError) {
                         notes.push_back(L"连接已失效：Antigravity 重启后约一分钟内自动重连。");
@@ -1417,26 +1714,34 @@ std::vector<DetailCard> BuildDetailCards(const std::vector<AccountView>& account
                     if (p5 || pw) {
                         std::wstring pool = L"Claude/GPT 池：";
                         std::wstring sum;
+                        std::wstring note_sum;
                         int min_p = 101;
                         bool any_empty = false;
                         if (p5) {
-                            sum += L"5h " + PercentText(*p5);
+                            const std::wstring s5 = L"5h " + PercentText(*p5);
+                            sum += s5;
+                            note_sum += s5;
                             if (p5->remaining_percent >= 0) {
                                 min_p = std::min(min_p, (int)p5->remaining_percent);
                                 if (p5->remaining_percent == 0 && !p5->tiny_positive)
                                     any_empty = true;
                             }
                         }
-                        if (p5 && pw) sum += L" · ";
+                        if (p5 && pw) {
+                            sum += L" · ";
+                            note_sum += L" · ";
+                        }
                         if (pw) {
-                            sum += L"周 " + PercentText(*pw);
+                            const std::wstring pw_pct = PercentText(*pw);
+                            sum += L"7d " + pw_pct;
+                            note_sum += L"周 " + pw_pct;
                             if (pw->remaining_percent >= 0) {
                                 min_p = std::min(min_p, (int)pw->remaining_percent);
                                 if (pw->remaining_percent == 0 && !pw->tiny_positive)
                                     any_empty = true;
                             }
                         }
-                        pool += sum;
+                        pool += note_sum;
                         notes.push_back(std::move(pool));
                         DetailTone pt = any_empty ? DetailTone::Bad
                                                   : (min_p <= kLowPct ? DetailTone::Warn
@@ -1465,6 +1770,176 @@ std::vector<DetailCard> BuildDetailCards(const std::vector<AccountView>& account
                 }
                 break;
             }
+            case AccountType::OpenRouter: {
+                if (s.status == FetchStatus::Unconfigured) {
+                    c.unconfigured = true;
+                    c.status_text = L"未配置";
+                    c.note = L"填写 OpenRouter API Key（Management Key 查账户余额，普通 Key 查限额与用量）。";
+                } else {
+                    fill_status(c, s);
+                    const MoneyBalance* primary = PrimaryBalance(s.balances);
+                    std::vector<std::wstring> note_parts;
+                    if (s.status == FetchStatus::AuthError) {
+                        note_parts.push_back(L"凭证失效：在右侧检查器更新 Key 后恢复查询。");
+                    }
+                    if (primary) {
+                        DetailWindowRow r;
+                        r.label = Utf8ToWide(primary->currency.empty() ? "USD" : primary->currency);
+                        Decimal d = ParseDecimal(primary->total_raw);
+                        r.value_text = Utf8ToWide(FormatMoney(d, primary->currency));
+                        if (primary->kind == "spend") {
+                            r.reset_text = !primary->spend_monthly_raw.empty() ? L"本月已用"
+                                                                               : L"累计已用";
+                            r.tone = DetailTone::Neutral;
+                        } else {
+                            r.reset_text = primary->kind == "budget" ? L"剩余预算" : L"可用余额";
+                            if (primary->has_total) {
+                                Decimal zero{};
+                                zero.valid = true;
+                                const double eff = EffectiveLowCny(a, kLowCny);
+                                const bool empty = CompareDecimal(d, zero) <= 0;
+                                bool low = false;
+                                if (!empty && eff >= 0.0) {
+                                    char thr_buf[32];
+                                    sprintf_s(thr_buf, "%.2f", eff);
+                                    Decimal thr = ParseDecimal(thr_buf);
+                                    low = CompareDecimal(d, thr) <= 0;
+                                }
+                                r.tone = empty ? DetailTone::Bad
+                                               : (low ? DetailTone::Warn : DetailTone::Neutral);
+                            }
+                        }
+                        c.rows.push_back(std::move(r));
+
+                        if (!primary->spend_daily_raw.empty()) {
+                            Decimal dd = ParseDecimal(primary->spend_daily_raw);
+                            if (dd.valid) {
+                                c.spend_text =
+                                    L"今日消耗 " + Utf8ToWide(FormatMoney(dd, primary->currency));
+                            }
+                        }
+                        if (IsBalanceStale(*primary, s, interval_sec, now_mono))
+                            note_parts.push_back(L"余额数据可能已过期");
+
+                        auto fmt_opt = [&](const std::string& raw) -> std::wstring {
+                            if (raw.empty()) return {};
+                            Decimal dec = ParseDecimal(raw);
+                            if (!dec.valid) return {};
+                            return Utf8ToWide(FormatMoney(dec, primary->currency));
+                        };
+                        if (primary->kind == "credits") {
+                            std::wstring split;
+                            if (auto tc = fmt_opt(primary->topped_raw); !tc.empty())
+                                split += L"总充值 " + tc;
+                            if (auto tu = fmt_opt(primary->spend_total_raw); !tu.empty()) {
+                                if (!split.empty()) split += L" · ";
+                                split += L"已用 " + tu;
+                            }
+                            if (!split.empty()) {
+                                c.sub_pools.push_back(
+                                    {L"额度构成", std::move(split), DetailTone::Neutral, -1.0f});
+                            }
+                            note_parts.push_back(L"Management Key 账户余额（总充值减累计消耗）");
+                        } else if (primary->kind == "budget") {
+                            std::wstring bsum;
+                            DetailTone bt = DetailTone::Neutral;
+                            float bp = -1.0f;
+                            if (auto lim = fmt_opt(primary->topped_raw); !lim.empty())
+                                bsum += L"上限 " + lim;
+                            if (const QuotaWindow* bw = s.FindWindow("or_budget")) {
+                                if (bw->availability == Availability::Known &&
+                                    bw->remaining_percent >= 0) {
+                                    if (!bsum.empty()) bsum += L" · ";
+                                    bsum += L"剩余 " + PercentText(*bw);
+                                    bp = bw->tiny_positive ? 1.0f : (float)bw->remaining_percent;
+                                    if (bw->remaining_percent == 0 && !bw->tiny_positive)
+                                        bt = DetailTone::Bad;
+                                    else if (LowPercent(*bw, kLowPct))
+                                        bt = DetailTone::Warn;
+                                    else
+                                        bt = DetailTone::Ok;
+                                }
+                                if (bw->has_reset && bw->reset_at_utc > now_unix) {
+                                    const int64_t left = bw->reset_at_utc - now_unix;
+                                    bsum += L" · " +
+                                            Utf8ToWide(FormatRemainingZh(left, left <= 86400)) +
+                                            L"重置";
+                                }
+                            }
+                            if (!bsum.empty()) {
+                                c.sub_pools.push_back({L"预算限额", std::move(bsum), bt, bp});
+                            }
+                            note_parts.push_back(
+                                L"普通 Key 预算限额（换用 Management Key 可看账户总余额）");
+                        } else {
+                            std::wstring sp;
+                            if (auto dm = fmt_opt(primary->spend_daily_raw); !dm.empty())
+                                sp += L"今日 " + dm;
+                            if (auto wm = fmt_opt(primary->spend_weekly_raw); !wm.empty()) {
+                                if (!sp.empty()) sp += L" · ";
+                                sp += L"本周 " + wm;
+                            }
+                            if (auto tm = fmt_opt(primary->spend_total_raw); !tm.empty()) {
+                                if (!sp.empty()) sp += L" · ";
+                                sp += L"累计 " + tm;
+                            }
+                            if (!sp.empty()) {
+                                c.sub_pools.push_back(
+                                    {L"周期消耗", std::move(sp), DetailTone::Neutral, -1.0f});
+                            }
+                            note_parts.push_back(
+                                L"普通 Key 未设预算上限，主显示已用金额（换用 Management Key 可看账户总余额）");
+                        }
+                    }
+
+                    // 免费模型日额度（:free 变体每日请求配额，UTC 00:00 重置）
+                    if (const QuotaWindow* fw = s.FindWindow("or_free_day")) {
+                        if (fw->availability == Availability::Known && fw->has_remaining &&
+                            fw->has_limit && c.sub_pools.size() < 2) {
+                            char fbuf[48];
+                            sprintf_s(fbuf, "剩余 %.0f / %.0f 次", fw->remaining, fw->limit);
+                            DetailTone ft = DetailTone::Neutral;
+                            float fp = fw->remaining_percent >= 0
+                                           ? (fw->tiny_positive ? 1.0f
+                                                                : (float)fw->remaining_percent)
+                                           : -1.0f;
+                            if (fw->remaining_percent == 0 && !fw->tiny_positive)
+                                ft = DetailTone::Bad;
+                            else if (LowPercent(*fw, kLowPct))
+                                ft = DetailTone::Warn;
+                            else if (fp >= 0)
+                                ft = DetailTone::Ok;
+                            c.sub_pools.push_back(
+                                {L"免费模型日额", Utf8ToWide(fbuf), ft, fp});
+                        }
+                    } else if (primary && primary->kind == "budget" && c.sub_pools.size() < 2) {
+                        std::wstring ksp;
+                        auto fmt_opt2 = [&](const std::string& raw) -> std::wstring {
+                            if (raw.empty()) return {};
+                            Decimal dec = ParseDecimal(raw);
+                            return dec.valid ? Utf8ToWide(FormatMoney(dec, primary->currency))
+                                             : std::wstring();
+                        };
+                        if (auto wm = fmt_opt2(primary->spend_weekly_raw); !wm.empty())
+                            ksp += L"本周 " + wm;
+                        if (auto mm = fmt_opt2(primary->spend_monthly_raw); !mm.empty()) {
+                            if (!ksp.empty()) ksp += L" · ";
+                            ksp += L"本月 " + mm;
+                        }
+                        if (!ksp.empty()) {
+                            c.sub_pools.push_back(
+                                {L"Key 消耗", std::move(ksp), DetailTone::Neutral, -1.0f});
+                        }
+                    }
+
+                    for (size_t i = 0; i < note_parts.size(); ++i) {
+                        if (i) c.note += L"；";
+                        c.note += note_parts[i];
+                    }
+                    if (!s.error_text.empty()) c.note = Utf8ToWide(s.error_text);
+                }
+                break;
+            }
         }
         // 最近一次重置倒计时（供页头异常优先摘要使用）
         for (const auto& w : s.windows) {
@@ -1484,7 +1959,7 @@ std::vector<DetailCard> BuildDetailCards(const std::vector<AccountView>& account
 }
 
 std::wstring FormatFlyoutResetText(const DetailCard& card) {
-    if (card.badge == L'D' || card.rows.empty()) return {};
+    if (card.badge == L'D' || card.badge == L'O' || card.rows.empty()) return {};
     const size_t n = std::min<size_t>(card.rows.size(), 2);
     std::wstring out;
     const std::wstring kStaleSuffix = L" · 旧数据";
@@ -1592,7 +2067,7 @@ void RecordSnapshotSamples(AccountHistory& h, const AccountConfig& acc,
         }
         append_pct(target->samples, w.tiny_positive ? 0 : w.remaining_percent);
     }
-    if (acc.type == AccountType::Deepseek && !snap.balances.empty()) {
+    if (ProviderIsMoneyAccount(acc.type) && !snap.balances.empty()) {
         const MoneyBalance* primary = PrimaryBalance(snap.balances);
         if (primary && primary->has_total && !primary->total_raw.empty()) {
             h.balance.currency = primary->currency;
@@ -1661,6 +2136,7 @@ bool TodaySpend(const BalanceHistory& b, int64_t now_utc, std::string& spend_raw
     ltm.tm_hour = 0;
     ltm.tm_min = 0;
     ltm.tm_sec = 0;
+    ltm.tm_isdst = -1;
     const int64_t midnight = (int64_t)mktime(&ltm);
     // 基线 = 今日 0 点前最后一个样本；无则取今日第一个样本
     const BalanceSample* base = nullptr;
@@ -1679,12 +2155,123 @@ bool TodaySpend(const BalanceHistory& b, int64_t now_utc, std::string& spend_raw
     return true;
 }
 
+YesterdaySpendResult ComputeYesterdaySpend(const BalanceHistory& b, int64_t now_utc,
+                                           bool spend_counter) {
+    YesterdaySpendResult res;
+    if (b.samples.empty()) return res;
+
+    // 今日 0 点 / 昨日 0 点（本地时区，mktime 自动处理跨月/跨年与夏令时）
+    time_t tt = (time_t)now_utc;
+    struct tm today_tm{};
+    if (localtime_s(&today_tm, &tt) != 0) return res;
+    today_tm.tm_hour = 0;
+    today_tm.tm_min = 0;
+    today_tm.tm_sec = 0;
+    today_tm.tm_isdst = -1;
+    const int64_t today_mid = (int64_t)mktime(&today_tm);
+
+    struct tm yest_tm = today_tm;
+    yest_tm.tm_mday -= 1;
+    yest_tm.tm_isdst = -1;
+    const int64_t yest_mid = (int64_t)mktime(&yest_tm);
+    if (today_mid <= yest_mid) return res;
+
+    struct ValidPt {
+        int64_t t_utc = 0;
+        Decimal val{};
+    };
+    ValidPt before{};
+    bool has_before = false;
+    std::vector<ValidPt> yest;
+    for (const auto& s : b.samples) {
+        Decimal d = ParseDecimal(s.total_raw);
+        if (!d.valid) continue;
+        if (s.t_utc <= yest_mid) {
+            if (!has_before || s.t_utc >= before.t_utc) {
+                before = {s.t_utc, d};
+                has_before = true;
+            }
+        } else if (s.t_utc <= today_mid) {
+            yest.push_back({s.t_utc, d});
+        }
+    }
+    if (yest.empty()) return res;
+
+    std::sort(yest.begin(), yest.end(),
+              [](const ValidPt& a, const ValidPt& b) { return a.t_utc < b.t_utc; });
+
+    // 昨日 0 点前最后样本作为日初锚点，前提是距昨日 0 点不超过 36 小时，或期间余额未变
+    // （防关机多日后把前几天的跨日消费误算到昨天）
+    constexpr int64_t kMaxBeforeGapSec = 36LL * 3600;
+    const bool before_usable =
+        has_before && ((yest_mid - before.t_utc) <= kMaxBeforeGapSec ||
+                       CompareDecimal(before.val, yest.front().val) == 0);
+
+    std::vector<ValidPt> seq;
+    if (before_usable) {
+        seq.reserve(yest.size() + 1);
+        seq.push_back(before);
+        seq.insert(seq.end(), yest.begin(), yest.end());
+        res.partial = false;
+    } else if (yest.size() >= 2) {
+        seq = std::move(yest);
+        res.partial = true;
+        res.coverage_start_utc = seq.front().t_utc;
+    } else {
+        return res; // 昨日仅 1 个样本且无可靠日初锚点
+    }
+
+    Decimal total_spend{};
+    total_spend.valid = true;
+    Decimal total_recharged{};
+    total_recharged.valid = true;
+
+    for (size_t i = 1; i < seq.size(); ++i) {
+        const Decimal& prev = seq[i - 1].val;
+        const Decimal& cur = seq[i].val;
+        Decimal diff = SubSignedDecimal(prev, cur); // prev - cur
+        if (!diff.valid || diff.unit == 0) continue;
+        if (!spend_counter) {
+            if (!diff.neg) {
+                total_spend = AddNonNegDecimal(total_spend, diff);
+            } else {
+                Decimal gain = diff;
+                gain.neg = false;
+                total_recharged = AddNonNegDecimal(total_recharged, gain);
+                res.recharged = true;
+            }
+        } else {
+            if (diff.neg) {
+                // 累计消耗单调上升：cur - prev 为本段消耗
+                Decimal delta = diff;
+                delta.neg = false;
+                total_spend = AddNonNegDecimal(total_spend, delta);
+            } else {
+                // 累计值回落：视为周期重置归零，本段计入重置后的当前值
+                if (!cur.neg && cur.unit > 0) {
+                    total_spend = AddNonNegDecimal(total_spend, cur);
+                }
+            }
+        }
+    }
+
+    res.has_data = true;
+    res.spend = total_spend;
+    res.recharged_amount = total_recharged;
+    return res;
+}
+
 bool AccountHasTrend(const UsageHistory& hist, const AccountConfig& acc,
                      const ProviderSnapshot& snap) {
     (void)snap;
     const AccountHistory* h = hist.Find(acc.id);
     if (!h) return false;
-    if (acc.type == AccountType::Deepseek) return h->balance.samples.size() >= 2;
+    if (ProviderIsMoneyAccount(acc.type)) {
+        if (h->balance.samples.size() >= 2) return true;
+        for (const auto& w : h->windows)
+            if (w.samples.size() >= 2) return true;
+        return false;
+    }
     for (const auto& w : h->windows)
         if (w.samples.size() >= 2) return true;
     return false;

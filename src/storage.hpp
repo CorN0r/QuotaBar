@@ -28,12 +28,13 @@ bool LoadSecrets(const std::vector<AccountConfig>& accounts, std::vector<std::st
 bool SaveSecrets(const std::vector<AccountConfig>& accounts,
                  const std::vector<std::string>& keys);
 
-// cache.json：最近成功快照、AIHOT 提醒去重记录和待确认队列，均不含凭证
+// cache.json：最近成功快照、AIHOT 提醒去重记录、待确认队列与每日日报去重日期，均不含凭证
 struct CacheData {
     std::vector<ProviderSnapshot> items; // 各账户最近快照（account_id 路由）
     int64_t saved_at_utc = 0;
     AihotNotifiedEvents aihot_notified;
     AihotNoticeQueue aihot_pending;
+    std::string daily_report_last_date;  // 最近一次自动余额日报成功发送的本地日期 "YYYY-MM-DD"
 };
 struct CacheJson {
     static std::string Dump(const CacheData& c);

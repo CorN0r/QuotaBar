@@ -58,6 +58,8 @@ private:
     void DestroyBannerEdit();
     void SubmitInlineKey();
     void SetInlineEcho(int kind, const std::wstring& text);
+    void StartAnimTimer();
+    void StopAnimTimer();
     void ReleaseBuffer();
     static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l);
 
@@ -77,7 +79,10 @@ private:
     int scroll_ = 0;
     int hover_ = -1;
     int pressed_ = -1;
+    POINT cursor_pt_{-1000, -1000};
     bool tracked_ = false;
+    bool anim_timer_on_ = false;
+    int64_t anim_start_mono_ = 0;
     bool banner_edit_open_ = false;
     bool dismissed_ag_ = false;
     bool dismissed_codex_ = false;

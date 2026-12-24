@@ -8,7 +8,7 @@ QuotaBar:Windows 11 x64 单进程额度常驻显示小工具（多账户卡片�
 
 ```bat
 build.bat                                    :: 主构建(需 VS2022 BuildTools 的 MSVC,无 CMake 也可)
-D:\Zcode\QuotaBar\build\QuotaBar.exe --selftest   :: 合成自测(462 项,不访问网络、不读写数据目录)
+build\QuotaBar.exe --selftest                 :: 合成自测（592 项，不访问网络、不读写数据目录）
 :: 结果:退出码 0=全过;结果追加写 build\selftest.txt(仅真实控制台才打印到屏幕)——文件是 APPEND 语义
 cmake -B build-cmake -G "Visual Studio 17 2022" -A x64   :: 备选构建
 ```
@@ -59,7 +59,7 @@ scheduler(定时器/退避/频率限制) ──→ http_client(WinHTTP 异步) �
 - **金额**只走 `Decimal` 定点;禁止二进制浮点加减;`FormatMoney` 处理 `<0.01` 展示;余量 0–1% 用 `tiny_positive`(`<1%`),不许显示成 0%。(例外:历史 spark/速率拟合用 double,仅绘图不参与金额业务)
 - **DPI**:进程为 PerMonitorV2 感知,系统不自动缩放 —— `tray_ui` 的对话框用 `g_layout_dpi`(96 DIP 设计值 × LayoutScale),`overlay` 用自己的 `Scaled()`;对话框/详情窗创建后必须先 `SetLayoutDpi` 再创建子控件,否则高缩放下控件挤压重叠(实测过的崩溃点)。
 - **日志脱敏**:不写 Key/Token/Authorization/完整响应;默认只记状态转移与错误。
-- **本机凭证类（无 API Key:codex / antigravity,`ProviderOps::uses_api_key=false`）**:凭证每次请求**现场读本机凭证源**（`~/.codex/auth.json` / `~/.gemini/<product>/daemon/hub_*.json`）,不缓存;`cred_rev` 恒 1;不进 secrets.dat（占位空段保持对齐）;**不进磁盘 cache**（本机凭证源可能已换账户,旧快照不得冒充）。`GetKey` 为空:codex = 未登录,antigravity = hub 未运行——后者仍保持调度（`local_hub`）,由 `StartFetch` 的缺源分支短周期重探。UI 里所有"是不是 codex"的判断 2026-11-27 起一律改查 `ProviderUsesApiKey`/`ProviderSingleCard`/`ProviderAlertCapable`,**不要再写 `type == AccountType::Codex` 特判**（现存的那几处是 Codex 专属语义:auth.json 令牌与 ChatGPT 账户身份锚）。
+- **本机凭证类（无 API Key:codex / antigravity,`ProviderOps::uses_api_key=false`）**:凭证每次请求**现场读本机凭证源**（`~/.codex/auth.json` / `~/.gemini/<product>/daemon/hub_*.json`）,不缓存;`cred_rev` 恒 1;不进 secrets.dat（占位空段保持对齐）;Codex **不进磁盘 cache**（免密直连云端，启动即可刷新且换账户时旧快照不得冒充），Antigravity（`local_hub`）允许入盘 `cache.json` 且 hub 退出/重启未运行时保留上次成功快照（标 `†` /「未运行」柔和态，不覆盖成空白引导，启动 hub 后 ~60s 自动恢复实时刷新）。`GetKey` 为空:codex = 未登录,antigravity = hub 未运行——后者仍保持调度（`local_hub`）,由 `StartFetch` 的缺源分支短周期重探。UI 里所有"是不是 codex"的判断 2026-11-27 起一律改查 `ProviderUsesApiKey`/`ProviderSingleCard`/`ProviderAlertCapable`,**不要再写 `type == AccountType::Codex` 特判**（现存的那几处是 Codex 专属语义:auth.json 令牌与 ChatGPT 账户身份锚）。
 
 ## 配置映射与界面行为备忘(跨文件才知道)
 
@@ -577,3 +577,90 @@ README,并把全部在途改动提交。
   `Shell_TrayWnd` 的子窗口,`EnumWindows` 枚举不到(归档脚本按进程找顶层窗口,够不着它),要用
   `FindWindowExW(Shell_TrayWnd, …, L"QuotaBarSlotWnd", …)`;快览浮层的开与收都是向它投
   `WM_LBUTTONUP`。开浮层→截图→收起放在同一个进程里做,免得中途失焦收起。
+
+## 2026-12-05 嵌入条值段折行丢词(修复)
+
+- **现象**:任务栏嵌入条某一列的值段丢了末词——Antigravity 显示成「5h · 7d 14%」(5h 后留白),十几分钟后
+  自己恢复。日志里查询成功,`slot 布局 total_full` 也按完整文本留了宽(538;数值回到两位数时 527),
+  所以不是数据或解析问题。
+- **根因**:`draw_seg_fmt` 把实测宽度直接当绘制矩形宽(`RECT{px, py, px + w, py + line_h}`),D2D 把
+  布局框宽算成 `(px + w) - px`,float32 下取决于 px 的位,可能比 w 短一个 ulp(≈1.5e-5px);默认自动换行
+  的 DWrite 格式据此在空格处断行(「5h」/「100%」),第二行落在两行窗口之外。触发条件恰为
+  `(px + w) - px < w`(带空格的串,任意小数横坐标里约 1/6~1/4 中招);列的 px = 左侧各列宽度累加,
+  所以任何数值位数/字宽变化(99%↔100%)都会让右侧各列随机「坏/好」。坐标取整治不了根(按同一判定
+  条件模拟 2000 种字宽,约六成在整数坐标上仍会中)。
+- **修法**:新增 `CreateSlotTextFormat`(taskbar_slot 纯函数),名称行/值行两个格式统一由它创建并
+  `SetWordWrapping(NO_WRAP)`——单行条永不换行,超宽只走 `TruncateSlotSegs` 的省略号。
+- **排查抓手**:嵌入条「缺字但留白」先看 `total_full` 是否仍按完整文本留宽;是则查绘制,不是则查数据。
+- **未查**:浮窗与主窗口的 GDI+ `DrawString`(overlay.cpp / theme.cpp)是否同类隐患。
+- 自测 +3 项(格式可创建、换行已关、横坐标扫描不折行);修复前同一扫描折行 535/18923。
+
+## 2026-12-10 OpenRouter 接入（465→514 项自测全绿）
+
+新增第六个数据源 OpenRouter（API Key 型，支持多张卡片，不在 `AppConfig::Defaults()` 默认集内，按需添加）：
+
+- **`AccountType` 末尾追加 `OpenRouter`(=5)**、`kAccountTypeCount` 5→6、`ui::kAddTypeCount` 5→6、`ui::kRadarApiCount` 3→4；`GuessProviderFromKey` 在 `sk-` 之前识别 `sk-or-`（避免误判 DeepSeek）。
+- **双端点 403 自动回退**：`ProviderOps` 新增可选回调 `build_fallback_request`——OpenRouter 主端点 `GET https://openrouter.ai/api/v1/credits`（Management Key，查账户总余额 `total_credits - total_usage`），普通推理 Key 遇真实 HTTP 403 时，调度器（`Scheduler::OnResponse`）与检查器探活（`App::OnProbeResponse_`）自动切至 `GET https://openrouter.ai/api/v1/key` 并按 `cred_rev` 记住（后续轮询不再发 403；换 Key 重置；备用端点再遇 403 正常停机 AuthError 杜绝循环；401 直接停机不回退）。
+- **`ParseOpenRouterResponse` 双形态解析**（契约 `openrouter-credits-key@2026-12`，依据官方 `openrouter.ai/openapi.yaml`）：
+  - `/credits`：`kind="credits"`，定点 `Decimal` 减法算余量（兼容科学计数法与超支负号），次级条显示总充值/累计已用；
+  - `/key` 有预算上限（优先 `effective_budget`，其次 `limit`）：`kind="budget"`，主显剩余预算 `$`，同步产出 `or_budget` 比例窗（驱动圆环弧度与检查器切页）与 `or_free_day` 免费模型日额；
+  - `/key` 无上限（`limit: null`）：`kind="spend"`，主显本月已用（缺则累计已用），**不触发低余额告警或耗尽红灯**，次级条显示周期消耗与 `free_model_daily_requests` 免费日额。
+- **金额类账户抽象**：新增 `ProviderIsMoneyAccount`/`ProviderCurrencySymbol` 收敛原先散落的 `AccountType::Deepseek` 特判（卡片数值面板、快览浮层、检查器趋势 `$`/`¥` 与多 tab 切换、低额预警菜单与通知）；`MoneyBalance` 新增可选字段 `kind` / `spend_{daily,weekly,monthly,total}_raw` 并同步 `SnapshotJson` 往返。
+- **原厂图标**：`assets/provider_raw/openrouter-touch.png`（官网 `apple-touch-icon.png` 180px 黑底荧光青绿 OR 字标）经 `make_provider_icons.py` 归一化为 128px 圆角芯片 `assets/provider/openrouter.png`，内嵌资源 `PVID_OPENROUTER`。
+- **自测**：新增 `TestOpenRouter` + 更新 `TestProviderIcons`/`TestP0Redesign`/`TestAntigravity`（原未知类型断言 `type=5` 改 `type=99`），共 514/514 通过，`/W4` 零警告。
+
+## 2026-12-12 手机推送：经 Hermes 把提醒发到微信（519→557 项自测全绿）
+
+提醒多一条旁路通道：`notify` 模块新增 `AgentPusher`，经外部命令
+`hermes send --to <平台> --json --file <UTF-8 临时文件>` 把提醒发到手机 IM（Hermes Agent 的一次性发送命令，
+不经过模型）。默认关闭；开启后四个提醒触发点（额度重置/耗尽恢复、低额阈值、低余额、AIHOT 重置预告）
+在本地 Toast/弹窗之外各转发一行，沿用触发点自带的滞回去重。
+
+- **配置**：`NotifyConfig::agent_enabled`（默认 false）/`agent_target`（默认 `weixin`）/`hermes_exe`
+  （空=自动探测）；落盘键 `notify.agent_enabled/agent_target/hermes_exe`。`agent_target` 是命令行参数，
+  读入时过 `notify::AgentTargetValid`（白名单 `[A-Za-z0-9_.:@#+-]`、≤120 字符），不合法回落 `weixin`
+  ——**读入配置与拼命令行共用同一校验，放宽字符集两处一起改**。
+- **设置页**（`disp_layout` 第 3 分区末尾）：开关行 + `发送测试`；开启后展开「推送目标」步进
+  （`kAgentTargets` 12 个平台循环，值区 130 DIP）与状态行。这一页没有文本输入框（全是即点即存的
+  开关/分段/步进），所以目标是步进器而不是输入框；精确到会话的 `platform:chat_id` 只能手改 config.json。
+- **不开线程**：子进程由 UI 线程定时器轮询（`kTimerAgentPoll`=4，250ms，仅在途时由推送器自管起停），
+  `Tick` 里排水/查退出/超时；`PeekNamedPipe` 只读「已到达」的字节数，同步管道句柄上的 `ReadFile`
+  不会阻塞 UI 线程。回调在 UI 线程同步执行；起不来时（目标非法/找不到 hermes.exe）`Enqueue`
+  内同步回调失败并返回 false——调用方回显前要看返回值，别用一句笼统提示盖掉具体原因。
+- **子进程三件套**：① `CREATE_NO_WINDOW`（`hermes.exe` 是控制台程序，不加会每次弹黑窗）；
+  ② 句柄继承走 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 白名单（`bInheritHandles=TRUE` 会把进程内
+  一切可继承句柄漏给子进程）；③ 作业对象 `KILL_ON_JOB_CLOSE`——`hermes.exe` 只是启动器，真正干活的
+  是它再拉起的 Python，只杀启动器会留孤儿；实测在途中止后两代进程一起消失、临时文件已删。
+- **消息经 `--file` 传 UTF-8 文件**，不走命令行参数也不走 stdin（Hermes 启动器用 `-I` 隔离模式起
+  自带的 Python，管道编码没有保证）。stdout/stderr 各接一根管道：`--json` 的结果 JSON 与报错文本
+  不合流；`ParseAgentResult` 以退出码为准，已知故障（会话未就绪 / 限频 / 未登录平台）附中文处置提示。
+- **串行 + 合并**：同一时刻最多一个在途子进程（每条约 8 秒启动开销），在途期间入队的消息合并成
+  下一条（空行分隔）。`hermes send` 是一次性命令，失败不补发——队列/合并/超时（150 秒）都由 QuotaBar
+  负责；它的限频熔断是进程内的，跨调用不共享。
+- **挂接点**：`App::OnNotifyThreshold` 三处 + `OnAihotMonitorChanged` 新公告处 → `AgentNotify_`。
+  重置提醒走独立弹窗时不经过 `Notify_()`，所以挂在触发点而不是 `Notify_()` 里。
+- **首轮不推手机**：`AccountNotifyTrack::observed`（默认 false）——每个账户启动后的第一轮成功快照
+  不推送。`below_fired` 只在内存里，重启后会把「本来就低于阈值」重新判成刚跌破；本机弹窗照旧
+  （既有行为），但 QuotaBar 常随开机启动，手机上每次登录都收一条就是打扰。重置提醒本身已有
+  「首次观测只建基线」，这里把同样的保护补给推送通道。换 Key/删账户会清跟踪项，那一轮同样不推。
+- **联调工具** `experiments/agent_push/harness.cpp`：链接产品同款 `AgentPusher` 真实发送，不需要
+  退出运行中的实例，也不碰数据目录；`--abort-ms N` 验证在途中止的进程树清理，`--batch N` 验证合并。
+  真机实测：单条 12.3 秒送达，3 条合并成第 2 条 11.7 秒。构建脚本 `build/agentpush/build.py`
+  （隔离输出，镜像 `build.bat` 的编译参数）。
+- **测试坑**：C++ 原始字符串 `R"(...)"` 里的 JSON 样本只要含 `)"` 就会提前结束（`"…(or re-pair)"`
+  这种），用带分隔符的 `R"json(...)json"`；`CommandLineToArgvW` 对 argv[0]（程序名）不处理反斜杠
+  转义，转义往返用例的 exe 路径不能以反斜杠结尾——这恰好是真实约束（它是文件路径）。
+- **界面只显示「怎么办」**：`AgentSendOutcome` 把报错原文（`detail`）与中文处置办法（`hint`）分开带出，
+  状态行/回显优先用 `hint`，原文只进日志。真机上 Hermes 的原文 130 多个字符，与提示拼接后中文被挤到
+  行尾、省略号截掉，正好把唯一有用的那句吃了（实测踩坑，原先是一个字段拼接）。
+- **微信会话过期（2026-12-12 实测）**。会话凭证约 24 小时后可能过期，报错为
+  `session not ready … prepare failed`。给机器人发一条消息后可以恢复。联调时可先用
+  `hermes send` 对照验证通道是否可用。
+- **飞书**：裸目标 `feishu`（home channel）在这台机器上返回 `[232009] … chat which has already been
+  dissolved`——`FEISHU_HOME_CHANNEL` 指向的会话已不存在；用 `hermes send --list` 里的私聊 id 作
+  `feishu:<oc_…>` 才发得出去（约 21 秒）。带会话 id 的目标 UI 步进器选不到，只能手改 config.json。
+- **真机验证**（换上 `build\QuotaBar.exe` 后，`experiments/ui_shots/readme_shots.ps1` 投递滚轮/点击）：
+  开关落盘、目标行展开、点「发送测试」后状态行「正在发送…」与底部回显、结束后状态行换成结果，全通。
+  点击坐标不靠估：`build/agentpush/layout.cpp` 直接调 `ui::ComputeDispLayout` 算出客户区像素坐标
+  （内容矩形规则与 `detail_shell.cpp` 的 `ComputeShellRects` 一致；该函数是 static，外部拿不到）。
+- 自测 +38 项（`TestAgentPush` 34 + `TestDispLayout` 手机推送 4）。

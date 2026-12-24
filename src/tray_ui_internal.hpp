@@ -66,12 +66,15 @@ enum {
     kWMin, kWMax, kWClose, kWRefresh,
     kWNav0, kWNav1, kWNav2,
     kWAddCard,        // 页头「添加卡片」按钮（展开/收起新建面板）
+    kWQuotaFreqCycle, // 额度页头刷新频率胶囊快捷切换
+    kWResetRefresh,   // 重置监控页「立即检查」按钮
+    kWResetAlertChip, // 重置监控页「弹窗提醒已开启」快捷切换胶囊
     // 添加面板
-    kWAddType0, kWAddType1, kWAddType2, kWAddType3, kWAddType4, // 连续,与 kAddTypes 同序
+    kWAddType0, kWAddType1, kWAddType2, kWAddType3, kWAddType4, kWAddType5, // 连续,与 kAddTypes 同序
     kWAddCreate, kWAddCancel, kWAddKeyEye, kWAddKeyCopy, kWAddKeyClear,
     // 零配置「环境雷达」冷启动引导控件（空态）
     kWRadarCodex, kWRadarAg,
-    kWRadarType0, kWRadarType1, kWRadarType2, // Kimi / GLM / DeepSeek
+    kWRadarType0, kWRadarType1, kWRadarType2, kWRadarType3, // Kimi / GLM / DeepSeek / OpenRouter
     kWRadarCreate, kWRadarKeyEye, kWRadarKeyClear,
     // P2 右侧账户检查器抽屉（340 DIP）
     kWInspClose,
@@ -91,13 +94,17 @@ enum {
     kWLowColor, kWBrandName, kWEmbIcons, kWEmbNames, kWEmbWindows, kWSlotClick,
     kWFreq0, kWFreq1, kWFreq2, kWFreq3,       // 刷新频率 4 档（1m/3m/5m/15m节能）
     kWNotify, kWResetRem, kWResetTest, kWAihotResetRem,
-    kWResetTrig0, kWResetTrig1, kWResetTrig2, // 重置触发范围：全部重置 / 低额·耗尽 / 仅耗尽
+    kWResetTrig0, kWResetTrig1, kWResetTrig2, kWResetTrig3, // 重置触发范围：周/耗尽(3) / 仅耗尽(2) / 低额·耗尽(1) / 全部(0)
     kWResetMode0, kWResetMode1, kWResetMode2, // 重置弹窗方式：系统通知 / 独立弹窗 / 耗尽弹窗
     kWThrPctDec, kWThrPctInc, kWThrCnyDec, kWThrCnyInc,
     kWAutoStart, kWHotkey, kWClearData,
     // 显示页·位置定位区（P2：原地直操拖动 + 重置 + 精细微调滑杆；砍掉 0..2000 抽象 X/Y 滑杆）
     kWArrangeStart, kWArrangeReset,
     kWPosZero, kWPosSlider, kWBarSnap, kWBarSnapXSlider,
+    // 显示页·刷新与提醒「手机推送」（经 Hermes 发到手机 IM）：开关 / 发送测试 / 目标步进 / 推送级别 / 余额每日日报
+    kWAgentPush, kWAgentTest, kWAgentTargetDec, kWAgentTargetInc,
+    kWAgentPrioHigh, kWAgentPrioAll,
+    kWDailyReport, kWDailyReportSend, kWDailyHourDec, kWDailyHourInc,
     // 额度卡片页脚/行内链接（放在 500 独立区间，杜绝与任何页面控件碰撞）
     kWLink0 = 500,
 };
@@ -113,6 +120,7 @@ constexpr int kAccNote = 10;    // ⓘ 口径说明悬停命中区
 constexpr int kAccResume = 12;  // 底部「已暂停」行「恢复」按钮
 constexpr int kAccDrag = 13;    // 卡片头部拖拽排序命中区（F3；按下拖离阈值 6px 起拖）
 constexpr int kAccPausedDel = 14; // 底部「已暂停」行「删除」按钮
+constexpr int kAccBody = 15;    // 卡片主体（点击开检查器，拖离 >6px 亦可直接起拖排序）
 
 // 原生 EDIT 控件 id（P2：卡片内联输入框已收归右侧检查器单例，整窗最多 4 枚 EDIT）
 enum { kEditAddAlias = 1301, kEditAddKey = 1302,
@@ -147,9 +155,73 @@ extern bool g_tracked;
 extern bool g_maximized;
 inline bool Hot(int id) { return g_hover == id; }
 inline bool Down(int id) { return g_pressed == id; }
-// 卡片拖拽排序（F3）
-extern int g_drag_press_vis, g_drag_from, g_drag_target;
-extern POINT g_drag_start;
+// 卡片动态拖拽排序与弹簧归位状态（F3 升级：悬浮跟手 + 邻居实时让位 + 落位归位）
+struct CardMotionSlot {
+    std::string id;
+    float l = 0, t = 0, r = 0, b = 0;
+    float vl = 0, vt = 0, vr = 0, vb = 0;
+};
+struct CardDragState {
+    int press_vis = -1;       // 按下待起拖的可见序（未超过 6 DIP 阈值时只是普通按压）
+    int from_vis = -1;        // 拖拽中的源可见序（<0 = 未在拖拽）
+    int target_slot = -1;     // 当前目标插入槽位 0..n-1
+    std::string drag_id;      // 拖拽中的账户 id
+    POINT start_pt{};         // 按下起点（客户区）
+    POINT grab_offset{};      // 光标相对被拖卡左上角的抓点偏移（1:1 跟手不跳心）
+    int orig_w = 0, orig_h = 0;
+    std::vector<RECT> base_slots_doc; // 起拖快照的固定文档槽位（防变高往返抖动）
+
+    float float_x = 0, float_y = 0; // 悬浮卡当前客户区左上角
+    float vel_x = 0, vel_y = 0;     // 拖动速度平滑估计（松手速度交接）
+    POINT last_move_pt{};
+    int64_t last_move_ms = 0;
+
+    float lift = 0.0f, lift_vel = 0.0f; // 抬起度 0..1（阴影深度与高光边框）
+
+    bool ph_init = false;
+    float ph_l = 0, ph_t = 0, ph_r = 0, ph_b = 0;
+    float ph_vl = 0, ph_vt = 0, ph_vr = 0, ph_vb = 0;
+
+    std::string settling_id; // 刚松手/取消正在归位的账户 id（置顶绘制直到归位）
+    int64_t last_tick_ms = 0;
+    std::vector<CardMotionSlot> slots; // 各卡片实时动画矩形（按 account_id 索引）
+
+    bool Dragging() const { return from_vis >= 0; }
+    bool Animating() const { return from_vis >= 0 || !settling_id.empty() || !slots.empty(); }
+    CardMotionSlot* FindSlot(const std::string& id) {
+        for (auto& s : slots)
+            if (s.id == id) return &s;
+        return nullptr;
+    }
+    void ShiftY(int dy) {
+        if (dy == 0) return;
+        for (auto& s : slots) {
+            s.t += (float)dy;
+            s.b += (float)dy;
+        }
+        if (ph_init) {
+            ph_t += (float)dy;
+            ph_b += (float)dy;
+        }
+    }
+    void ResetDragOnly() {
+        press_vis = -1;
+        from_vis = -1;
+        target_slot = -1;
+        drag_id.clear();
+        base_slots_doc.clear();
+        ph_init = false;
+        vel_x = vel_y = 0.0f;
+    }
+    void ResetAll() {
+        ResetDragOnly();
+        settling_id.clear();
+        slots.clear();
+        lift = lift_vel = 0.0f;
+        last_tick_ms = 0;
+    }
+};
+extern CardDragState g_card_drag;
 
 // ---- 页脚/行内链接（kWLink0+i ↔ g_links[i]） ----
 struct PageLink {
@@ -177,14 +249,17 @@ struct EchoState {
     int64_t until = 0; // 单调钟到期时刻（NowMono 毫秒）
 };
 extern EchoState g_echo;
-constexpr int kTimerEcho = 3; // 详情窗回显定时器 id（该窗口此前无任何定时器占用）
+constexpr int kTimerEcho = 3;       // 详情窗回显定时器 id
+constexpr int kTimerDetailAnim = 4; // 详情窗光感动效定时器 id（仅额度页可见期运行，隐藏/切页即销毁）
+constexpr int kTimerCardMotion = 5; // 卡片拖拽让位与落位弹簧定时器（仅动画期间 60fps 运行，静止即停）
+extern double g_detail_anim_sec;    // 详情窗动画相位（秒）
 void UiEcho(HWND w, int kind, const wchar_t* text);    // 定义 ui_draw.cpp
 void PaintEchoPill(HDC m, int client_w, int client_h); // 定义 detail_shell.cpp
 
 struct QuotaUi {
     bool add_open = false;          // 「添加卡片」面板展开
-    int add_type = 0;               // 0=Kimi 1=Codex 2=GLM 3=Deepseek 4=Antigravity（chips 序）
-    int radar_type = 0;             // 环境雷达页 API 平台选型：0=Kimi 1=GLM 2=DeepSeek
+    int add_type = 0;               // 0=Kimi 1=Codex 2=GLM 3=Deepseek 4=Antigravity 5=OpenRouter（chips 序）
+    int radar_type = 0;             // 环境雷达页 API 平台选型：0=Kimi 1=GLM 2=DeepSeek 3=OpenRouter
     bool add_mask = true;           // 面板 Key 输入掩码态
     std::wstring add_error;         // 面板内联错误
     std::vector<std::string> expanded; // 展开设置区的账户 id
@@ -248,6 +323,33 @@ COLORREF ToneColor(DetailTone t);
 std::wstring RemainText(const std::wstring& s);
 bool IsAsciiText(const std::wstring& s);
 void DrawNoteBubble(HDC m, const RECT& card, const POINT& anchor, const std::wstring& text);
+
+// ---- 共享体积光感原语（Quick Peek 浮层与主窗口三页同源，定义在 ui_draw.cpp） ----
+struct HeroWindowPick {
+    int hero = -1; // 主光柱绑定窗口索引
+    int comp = -1; // 伴随次窗口索引
+};
+std::wstring FormatCompactDur(int64_t sec);
+std::wstring FormatPillResetShort(const DetailWindowRow& rw);
+std::wstring FormatCompanionReset(const DetailWindowRow& rw);
+DetailTone EvalWindowGlowTone(const DetailWindowRow& rw, const DetailCard& c);
+HeroWindowPick PickHeroWindows(const DetailCard& c);
+COLORREF GlowAccentColor(DetailTone tone);
+int MeasureMixedMono(HDC m, const std::wstring& s, theme::TypeSize sz, bool bold);
+void DrawMixedMono(HDC m, const RECT& rc, const std::wstring& s, theme::TypeSize sz, bool bold,
+                   COLORREF color, int align, int alpha = 255);
+void DrawObsidianCard(HDC m, const RECT& rc, int rad_px, bool dark, bool hot,
+                      COLORREF border_tint, bool has_tint, POINT cursor_pt);
+void DrawCardElevationShadow(HDC m, const RECT& rc, int rad_px, float lift, bool dark, int dpi);
+void DrawLuminousPill(HDC m, const RECT& card_rc, const RECT& pill, float pct, float time_left_pct,
+                      DetailTone tone, const std::wstring& left_text,
+                      const std::wstring& right_text, double anim_sec, bool animate, int dpi);
+void DrawGlowRing(HDC m, float cx, float cy, float diameter, float stroke, float pct,
+                  DetailTone tone, int alpha = 255);
+void DrawUnifiedProviderBadge(HDC m, const RECT& badge, AccountType atype, wchar_t fallback_ch,
+                              bool embed_icons, int dpi);
+void DrawFrostedSeg(HDC m, const RECT& box, int cells, int sel, int id_base,
+                    const wchar_t* const* names);
 // 返回 false=剪贴板打开/写入失败（被其他程序占用等），调用方负责回显
 bool CopyTextToClipboard(HWND h, const std::wstring& t);
 std::wstring EditTextW(HWND edit);
@@ -301,9 +403,11 @@ void PaintDisplay(HDC m, App* app, const RECT& content, HWND h);
 
 // ---- 布局入口（包装在页面 TU；纯计算在 quota_layout/disp_layout） ----
 ui::QuotaLayout ComputeQuota(App* app, const RECT& content);
+ui::QuotaLayout ComputeQuotaPreview(App* app, const RECT& content, int from_vis, int target_slot);
 ui::DispLayout ComputeDisp(const RECT& content);
 int SliderValueFrom(const RECT& rc, int vmin, int vmax, int x);
-int ComputeDragTarget(POINT pt, int from_vis);
+void SyncCardDragMotion(HWND h, App* app, const RECT& content);
+bool StepCardDragMotion(HWND h, App* app, const RECT& content);
 int HitAt_(POINT pt); // 兼容别名（勿用，见 HitAt）
 
 } // namespace qb

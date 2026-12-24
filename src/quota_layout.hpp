@@ -8,9 +8,9 @@
 namespace qb::ui {
 
 // 「添加卡片」面板的类型 chip 数（kAddTypes 同长，定义在 quota_page.cpp）
-inline constexpr int kAddTypeCount = 5;
-// 环境雷达 API Key 快捷接入平台数（Kimi / GLM / DeepSeek）
-inline constexpr int kRadarApiCount = 3;
+inline constexpr int kAddTypeCount = 6;
+// 环境雷达 API Key 快捷接入平台数（Kimi / GLM / DeepSeek / OpenRouter）
+inline constexpr int kRadarApiCount = 4;
 // 卡片最多直接显示的次级模型池/拆账行数
 inline constexpr int kMaxSubPools = 2;
 
@@ -45,7 +45,7 @@ struct QuotaLayout {
     RECT radar_local_btn[2]{};
     RECT radar_key{0, 0, 0, 0};
     RECT radar_key_eye{0, 0, 0, 0}, radar_key_clear{0, 0, 0, 0};
-    RECT radar_type[kRadarApiCount]{}; // 0=Kimi 1=GLM 2=DeepSeek
+    RECT radar_type[kRadarApiCount]{}; // 0=Kimi 1=GLM 2=DeepSeek 3=OpenRouter
     RECT radar_alias{0, 0, 0, 0};
     RECT radar_error{0, 0, 0, 0};
     RECT radar_console{0, 0, 0, 0};

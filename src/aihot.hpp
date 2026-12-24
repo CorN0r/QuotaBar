@@ -1,4 +1,5 @@
 #pragma once
+#include "config.hpp"
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -10,6 +11,7 @@
 
 namespace qb {
 
+struct AccountView;
 struct ProviderRequest;
 struct HttpResponse;
 
@@ -64,7 +66,19 @@ inline constexpr int64_t kAihotPollSeconds = 600;
 // 公开源的请求不带任何账户凭证。解析和退避可用合成响应自测。
 ProviderRequest BuildAihotResetRequest(const AihotResetSource& source, std::string_view etag);
 int64_t UpdateAihotResetFeed(AihotResetFeed& feed, const HttpResponse& response, int64_t now_utc);
-AihotPendingNotice MakeAihotPendingNotice(const AihotResetSource& source, const AihotResetEvent& event);
+AihotPendingNotice MakeAihotPendingNotice(const AihotResetSource& source, const AihotResetEvent& event,
+                                          std::string_view quota_hint = {});
+
+// 将 AIHOT 公开源映射到 QuotaBar 账户类型（未原生接入的平台如 claude/grok-bot 返回空）。
+std::optional<AccountType> AihotSourceAccountType(std::string_view slug);
+// 仅对本机已添加且未暂停的平台触发 AIHOT 自动弹窗与手机推送。
+bool ShouldNotifyAihotSource(const AihotResetSource& source, const std::vector<AccountView>& accounts);
+// 生成与该 AIHOT 源关联的本机当前余量提示（如「当前周余 28%，可趁重置前用完」；无有效快照返回空串）。
+std::string FormatAihotAccountQuotaHint(const AihotResetSource& source,
+                                        const std::vector<AccountView>& accounts);
+// 按平台查当前最近的待发生 AIHOT 重置预告（任务栏悬停/轻视觉提示用；无则返回空）。
+std::optional<AihotResetEvent> FindActiveAihotAnnouncement(const AihotResetFeeds& feeds,
+                                                           AccountType type, int64_t now_utc);
 
 std::vector<AihotResetEvent> TakeNewAihotAnnouncements(const AihotResetSource& source,
                                                       const AihotResetSnapshot& snapshot,

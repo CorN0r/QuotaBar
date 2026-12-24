@@ -9,7 +9,7 @@ namespace qb {
 
 enum Ic {
     IcNone = 0, IcSync, IcMin, IcMax, IcRestore, IcClose, IcDonut, IcTune, IcEye, IcEyeOff, IcCopy, IcClear, IcLock, IcRestart, IcInfo, IcBell, IcCheck, IcMinus, IcPlus,
-    IcSave, IcTrash, IcGrid, IcKeyboard, IcMonitor, IcCode, IcGrip, IcPin, IcPause, IcExternal,
+    IcSave, IcTrash, IcGrid, IcKeyboard, IcMonitor, IcCode, IcGrip, IcPin, IcPause, IcPlay, IcExternal, IcStudio, IcCalendar,
     IcMove, IcBolt, IcChevronR, IcChevronD
 };
 

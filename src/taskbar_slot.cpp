@@ -21,6 +21,9 @@ namespace qb {
 // ---------- 兼容层常量(§10.2:系统窗口类识别隔离在本模块) ----------
 namespace {
 constexpr wchar_t kSlotClass[] = L"QuotaBarSlotWnd";
+constexpr wchar_t kSlotTipClass[] = L"QuotaBarSlotTipWnd";
+constexpr UINT_PTR kSlotTipTimerId = 1;
+constexpr UINT kSlotTipDelayMs = 240;
 constexpr wchar_t kShellTrayClass[] = L"Shell_TrayWnd";
 constexpr wchar_t kTrayNotifyClass[] = L"TrayNotifyWnd";
 constexpr int kAnchorDepthMax = 6;          // 递归深度上限(探针同款)
@@ -209,6 +212,20 @@ void ComputeEmbedCols(const std::vector<float>& name_w, const std::vector<float>
     total = avail;
 }
 
+HRESULT CreateSlotTextFormat(IDWriteFactory* dwf, const wchar_t* family, float font_px,
+                             IDWriteTextFormat** out) {
+    if (!dwf || !out) return E_POINTER;
+    *out = nullptr;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt;
+    const HRESULT hr = dwf->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                             font_px, L"", &fmt);
+    if (FAILED(hr)) return hr;
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); // 单行条永不换行（见头文件注释）
+    *out = fmt.Detach();
+    return S_OK;
+}
+
 const char* SlotDegradeText(SlotDegrade d) {
     switch (d) {
         case SlotDegrade::NoHost: return "任务栏不可用";
@@ -264,13 +281,22 @@ bool TaskbarSlot::Create(HINSTANCE hinst) {
     wc.lpfnWndProc = &TaskbarSlot::SlotProc;
     wc.hInstance = hinst;
     wc.lpszClassName = kSlotClass;
-    if (!RegisterClassExW(&wc)) return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    WNDCLASSEXW twc{};
+    twc.cbSize = sizeof(twc);
+    twc.lpfnWndProc = &TaskbarSlot::TipProc;
+    twc.hInstance = hinst;
+    twc.lpszClassName = kSlotTipClass;
+    if (!RegisterClassExW(&twc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     return true;
 }
 
 void TaskbarSlot::Destroy() {
     exiting_ = true;
     active_ = false;
+    HideTip();
+    if (tip_wnd_ && IsWindow(tip_wnd_)) DestroyWindow(tip_wnd_);
+    tip_wnd_ = nullptr;
     SetVisible(false);
     if (wnd_ && IsWindow(wnd_)) DestroyWindow(wnd_);
     wnd_ = nullptr;
@@ -286,6 +312,8 @@ LRESULT CALLBACK TaskbarSlot::SlotProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             self->wnd_ = nullptr;
             self->hover_ = false;
             self->hover_tracked_ = false;
+            self->hover_col_ = -1;
+            self->HideTip();
             self->ResetComposition();
         }
         return DefWindowProcW(h, m, w, l);
@@ -340,12 +368,38 @@ LRESULT CALLBACK TaskbarSlot::SlotProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, h, 0};
                     if (TrackMouseEvent(&tme)) self->hover_tracked_ = true;
                 }
+                if (!self->arrange_mode_ && self->cfg_.slot_interactive) {
+                    const int col = self->HitTestCol((int)(short)LOWORD(l));
+                    if (col != self->hover_col_) {
+                        self->hover_col_ = col;
+                        if (col < 0) {
+                            self->HideTip();
+                        } else if (self->tip_visible_) {
+                            self->ShowTipForCol(col);
+                        } else {
+                            SetTimer(h, kSlotTipTimerId, kSlotTipDelayMs, nullptr);
+                        }
+                    }
+                }
+                return 0;
+            }
+            break;
+        case WM_TIMER:
+            if (self && w == kSlotTipTimerId) {
+                KillTimer(h, kSlotTipTimerId);
+                if (self->hover_ && !self->arrange_mode_ && self->cfg_.slot_interactive &&
+                    self->hover_col_ >= 0) {
+                    self->ShowTipForCol(self->hover_col_);
+                }
                 return 0;
             }
             break;
         case WM_MOUSELEAVE:
             if (self) {
                 self->hover_tracked_ = false;
+                self->hover_col_ = -1;
+                KillTimer(h, kSlotTipTimerId);
+                self->HideTip();
                 if (self->hover_) {
                     self->hover_ = false;
                     self->DrawSwapchainFrame();
@@ -354,6 +408,10 @@ LRESULT CALLBACK TaskbarSlot::SlotProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             break;
         case WM_LBUTTONUP:
+            if (self) {
+                KillTimer(h, kSlotTipTimerId);
+                self->HideTip();
+            }
             if (self && self->arrange_mode_) {
                 if (self->arrange_dragging_) {
                     self->arrange_dragging_ = false;
@@ -384,6 +442,10 @@ LRESULT CALLBACK TaskbarSlot::SlotProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             break;
         case WM_RBUTTONUP:
+            if (self) {
+                KillTimer(h, kSlotTipTimerId);
+                self->HideTip();
+            }
             if (self && self->arrange_mode_ && self->arrange_exit_cb_) {
                 self->arrange_exit_cb_();
                 return 0;
@@ -434,15 +496,254 @@ void TaskbarSlot::ApplyInteractivity() {
     if (!interactive && hover_) {
         hover_ = false;
         hover_tracked_ = false;
+        hover_col_ = -1;
+        HideTip();
         content_dirty_ = true;
+    }
+    if (arrange_mode_) HideTip();
+}
+
+int TaskbarSlot::HitTestCol(int x_px) const {
+    const float fx = (float)x_px;
+    const float half_gap = 0.5f * (float)(kColGapDip * dpi_ / 96);
+    for (size_t i = 0; i < col_x_.size() && i < col_w_.size() && i < items_.size(); ++i) {
+        if (fx >= col_x_[i] - half_gap && fx <= col_x_[i] + col_w_[i] + half_gap) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+void TaskbarSlot::EnsureTipWindow() {
+    if (tip_wnd_ && IsWindow(tip_wnd_)) return;
+    tip_wnd_ = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+        kSlotTipClass, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, inst_, this);
+    if (tip_wnd_) theme::ApplyWindowChrome(tip_wnd_);
+}
+
+void TaskbarSlot::HideTip() {
+    if (wnd_ && IsWindow(wnd_)) KillTimer(wnd_, kSlotTipTimerId);
+    tip_visible_ = false;
+    tip_col_ = -1;
+    if (tip_wnd_ && IsWindow(tip_wnd_)) ShowWindow(tip_wnd_, SW_HIDE);
+}
+
+void TaskbarSlot::ShowTipForCol(int col) {
+    if (!wnd_ || !IsWindow(wnd_) || !visible_ || arrange_mode_ || !cfg_.slot_interactive) {
+        HideTip();
+        return;
+    }
+    if (col < 0 || (size_t)col >= items_.size() || (size_t)col >= col_x_.size() ||
+        (size_t)col >= col_w_.size()) {
+        HideTip();
+        return;
+    }
+    const EmbedRowItem& it = items_[col];
+    if (it.reset_tip.empty()) {
+        HideTip();
+        return;
+    }
+    EnsureTipWindow();
+    if (!tip_wnd_) return;
+
+    tip_col_ = col;
+    auto S = [this](int dip) { return std::max(1, dip * dpi_ / 96); };
+
+    // 按行拆解文案并测量卡片尺寸（框高遵守 CLAUDE.md GDI+ LineLimit ≥ 1.4×字号）
+    std::vector<std::wstring> lines;
+    size_t pos = 0;
+    while (pos <= it.reset_tip.size()) {
+        const size_t nl = it.reset_tip.find(L'\n', pos);
+        std::wstring ln = nl == std::wstring::npos ? it.reset_tip.substr(pos)
+                                                   : it.reset_tip.substr(pos, nl - pos);
+        if (!ln.empty()) lines.push_back(std::move(ln));
+        if (nl == std::wstring::npos) break;
+        pos = nl + 1;
+    }
+    if (lines.empty()) {
+        HideTip();
+        return;
+    }
+
+    HDC sc = GetDC(nullptr);
+    theme::TextStyle ts_title;
+    ts_title.px = theme::TypeSizeDip(theme::TypeSize::Body) * dpi_ / 96.0f;
+    ts_title.bold = true;
+    theme::TextStyle ts_badge;
+    ts_badge.px = theme::TypeSizeDip(theme::TypeSize::Mini) * dpi_ / 96.0f;
+    ts_badge.bold = true;
+    theme::TextStyle ts_line;
+    ts_line.px = theme::TypeSizeDip(theme::TypeSize::Cap) * dpi_ / 96.0f;
+
+    int content_w = (int)std::ceil(theme::MeasureTextPx(sc, it.name.c_str(), ts_title).cx);
+    if (!it.reset_badge.empty()) {
+        content_w += S(8) + S(14) +
+                     (int)std::ceil(theme::MeasureTextPx(sc, it.reset_badge.c_str(), ts_badge).cx);
+    }
+    for (const auto& ln : lines) {
+        const int lw = (int)std::ceil(theme::MeasureTextPx(sc, ln.c_str(), ts_line).cx);
+        if (lw > content_w) content_w = lw;
+    }
+    ReleaseDC(nullptr, sc);
+
+    const int pad_x = S(12);
+    const int pad_y = S(9);
+    const int title_h = S(20);
+    const int line_h = S(19);
+    const int gap = S(4);
+    const int w = std::min(std::max(content_w + pad_x * 2 + S(4), S(168)), S(360));
+    const int h = pad_y * 2 + title_h + gap + (int)lines.size() * line_h;
+
+    RECT wr{};
+    GetWindowRect(wnd_, &wr);
+    HMONITOR mon = MonitorFromWindow(wnd_, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    RECT wa{};
+    if (GetMonitorInfoW(mon, &mi)) {
+        wa = mi.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    }
+    const int anchor_cx = wr.left + (int)std::round(col_x_[col] + col_w_[col] * 0.5f);
+    int x = anchor_cx - w / 2;
+    const int edge = S(6);
+    if (x < wa.left + edge) x = wa.left + edge;
+    if (x + w > wa.right - edge) x = wa.right - edge - w;
+    int y = wr.top - h - S(8);
+    if (y < wa.top + edge) y = wr.bottom + S(8);
+
+    tip_visible_ = true;
+    SetWindowPos(tip_wnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(tip_wnd_, nullptr, FALSE);
+    UpdateWindow(tip_wnd_);
+}
+
+void TaskbarSlot::PaintTip(HDC hdc) {
+    if (!tip_wnd_ || tip_col_ < 0 || (size_t)tip_col_ >= items_.size()) return;
+    RECT cr{};
+    GetClientRect(tip_wnd_, &cr);
+    const int w = cr.right - cr.left;
+    const int h = cr.bottom - cr.top;
+    if (w <= 0 || h <= 0) return;
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ old = SelectObject(mem, bmp);
+
+    const bool dark = !dark_text_;
+    const COLORREF bg = dark ? RGB(0x14, 0x1B, 0x2B) : RGB(0xFC, 0xFD, 0xFF);
+    const COLORREF bd = dark ? RGB(0x2B, 0x35, 0x4A) : RGB(0xCF, 0xD8, 0xE6);
+    const COLORREF fg = dark ? RGB(0xF1, 0xF5, 0xF9) : RGB(0x11, 0x18, 0x27);
+    const COLORREF sub = dark ? RGB(0x94, 0xA3, 0xB8) : RGB(0x47, 0x55, 0x69);
+    const COLORREF accent = dark ? RGB(0x38, 0xBD, 0xF8) : RGB(0x02, 0x84, 0xC7);
+    const COLORREF badge_bg = dark ? RGB(0x0F, 0x2A, 0x3D) : RGB(0xE0, 0xF2, 0xFE);
+
+    auto S = [this](int dip) { return std::max(1, dip * dpi_ / 96); };
+    SetDCBrushColor(mem, bg);
+    FillRect(mem, &cr, (HBRUSH)GetStockObject(DC_BRUSH));
+    theme::StrokeRoundRectPx(mem, RECT{0, 0, w - 1, h - 1}, S(8), bd, 255, 1.0f);
+
+    const EmbedRowItem& it = items_[tip_col_];
+    const int pad_x = S(12);
+    const int pad_y = S(9);
+    const int title_h = S(20);
+    const int line_h = S(19);
+    const int gap = S(4);
+
+    theme::TextStyle ts_title;
+    ts_title.px = theme::TypeSizeDip(theme::TypeSize::Body) * dpi_ / 96.0f;
+    ts_title.color = fg;
+    ts_title.bold = true;
+    ts_title.valign = 1;
+
+    int title_right = w - pad_x;
+    if (!it.reset_badge.empty()) {
+        theme::TextStyle ts_badge;
+        ts_badge.px = theme::TypeSizeDip(theme::TypeSize::Mini) * dpi_ / 96.0f;
+        ts_badge.color = accent;
+        ts_badge.bold = true;
+        ts_badge.align = 1;
+        ts_badge.valign = 1;
+        const int bw =
+            (int)std::ceil(theme::MeasureTextPx(mem, it.reset_badge.c_str(), ts_badge).cx) + S(12);
+        const int bh = S(17);
+        const RECT brc{w - pad_x - bw, pad_y + (title_h - bh) / 2, w - pad_x,
+                       pad_y + (title_h + bh) / 2};
+        theme::FillRoundRectPx(mem, brc, S(8), badge_bg, 255);
+        theme::DrawTextPx(mem, brc, it.reset_badge.c_str(), ts_badge);
+        title_right = brc.left - S(6);
+    }
+    theme::DrawTextPx(mem, RECT{pad_x, pad_y, title_right, pad_y + title_h}, it.name.c_str(),
+                      ts_title);
+
+    theme::TextStyle ts_line;
+    ts_line.px = theme::TypeSizeDip(theme::TypeSize::Cap) * dpi_ / 96.0f;
+    ts_line.valign = 1;
+
+    int y = pad_y + title_h + gap;
+    size_t pos = 0;
+    while (pos <= it.reset_tip.size()) {
+        const size_t nl = it.reset_tip.find(L'\n', pos);
+        std::wstring ln = nl == std::wstring::npos ? it.reset_tip.substr(pos)
+                                                   : it.reset_tip.substr(pos, nl - pos);
+        if (!ln.empty()) {
+            const bool is_aihot = ln.rfind(L"AIHOT", 0) == 0;
+            ts_line.color = is_aihot ? accent : sub;
+            ts_line.bold = is_aihot;
+            theme::DrawTextPx(mem, RECT{pad_x, y, w - pad_x, y + line_h}, ln.c_str(), ts_line);
+            y += line_h;
+        }
+        if (nl == std::wstring::npos) break;
+        pos = nl + 1;
+    }
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+LRESULT CALLBACK TaskbarSlot::TipProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    TaskbarSlot* self = nullptr;
+    if (m == WM_NCCREATE) {
+        auto* cs = (CREATESTRUCTW*)l;
+        self = (TaskbarSlot*)cs->lpCreateParams;
+        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)self);
+    } else {
+        self = (TaskbarSlot*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    }
+    switch (m) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(h, &ps);
+            if (self) self->PaintTip(dc);
+            EndPaint(h, &ps);
+            return 0;
+        }
+        case WM_NCDESTROY:
+            if (self && self->tip_wnd_ == h) {
+                self->tip_wnd_ = nullptr;
+                self->tip_visible_ = false;
+                self->tip_col_ = -1;
+            }
+            return 0;
+        default:
+            return DefWindowProcW(h, m, w, l);
     }
 }
 
 // ---------- 事件入口 ----------
 
-void TaskbarSlot::Update(const std::vector<EmbedRowItem>& items, const DisplayConfig& cfg) {
+void TaskbarSlot::Update(const std::vector<EmbedRowItem>& items, const DisplayConfig& cfg,
+                         bool dark_text) {
     items_ = items;
     cfg_ = cfg;
+    dark_text_ = dark_text;
     ApplyInteractivity();
     if (!active_) {
         active_ = true;
@@ -450,6 +751,7 @@ void TaskbarSlot::Update(const std::vector<EmbedRowItem>& items, const DisplayCo
     }
     content_dirty_ = true;
     PresentIfActive();
+    if (tip_visible_ && tip_col_ >= 0) ShowTipForCol(tip_col_);
 }
 
 void TaskbarSlot::OnTaskbarCreated() {
@@ -476,6 +778,7 @@ void TaskbarSlot::OnDisplayChange() {
 
 void TaskbarSlot::Deactivate() {
     active_ = false;
+    HideTip();
     SetVisible(false);
 }
 
@@ -987,11 +1290,7 @@ bool TaskbarSlot::DrawSwapchainFrame() {
                 rt->DrawRoundedRectangle(rr, sbr.Get(), bw);
         }
     } else if (hover_ && cfg_.slot_interactive && last_w_ > 0 && last_h_ > 0) {
-        bool light_text = true;
-        if (!items_.empty()) {
-            const COLORREF nc = items_[0].name_color;
-            light_text = (GetRValue(nc) + GetGValue(nc) + GetBValue(nc)) > 380;
-        }
+        const bool light_text = !dark_text_;
         // Premultiplied alpha: RGB must be pre-multiplied by alpha
         D2D1_COLOR_F pill = light_text ? D2D1_COLOR_F{0.10f, 0.10f, 0.10f, 0.10f}
                                        : D2D1_COLOR_F{0.0f, 0.0f, 0.0f, 0.07f};
@@ -1029,7 +1328,7 @@ bool TaskbarSlot::DrawSwapchainFrame() {
             // 原厂图标模式：方芯片贴行高居中；图标未就绪回落文字
             UINT side_px = 0;
             const BYTE* pixels =
-                name_icons ? ProviderIconPixels(items_[i].type, side_px) : nullptr;
+                name_icons ? ProviderIconPixels(items_[i].type, side_px, !dark_text_) : nullptr;
             if (pixels && side_px > 0) {
                 Microsoft::WRL::ComPtr<ID2D1Bitmap> bm;
                 const D2D1_BITMAP_PROPERTIES props{
@@ -1069,6 +1368,26 @@ bool TaskbarSlot::DrawSwapchainFrame() {
             draw_seg_fmt(s.text, vx, vrow_y, s.color, fmt_value_.Get(), w);
             vx += w + (float)seg_gap;
         }
+        // 「即将重置 / 有重置预告」轻视觉微光条（底缘居中、零额外横宽，与低额琥珀/红语义不冲突）
+        if (items_[i].reset_soon && last_h_ > 0) {
+            const float scale = dpi_ / 96.0f;
+            const float bar_h = std::max(1.5f, 2.0f * scale);
+            const float bar_w = std::min(cw * 0.44f, 18.0f * scale);
+            const float bx = cx + (cw - bar_w) * 0.5f;
+            const float by = std::max(0.0f, (float)last_h_ - bar_h - 0.5f);
+            const float a = items_[i].weekly_reset_soon ? 0.92f : 0.62f;
+            // Premultiplied alpha
+            const D2D1_COLOR_F bc = dark_text_
+                                        ? D2D1_COLOR_F{0.01f * a, 0.52f * a, 0.78f * a, a}
+                                        : D2D1_COLOR_F{0.22f * a, 0.74f * a, 0.97f * a, a};
+            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> bbr;
+            if (SUCCEEDED(rt->CreateSolidColorBrush(bc, &bbr))) {
+                const float rad = bar_h * 0.5f;
+                rt->FillRoundedRectangle(
+                    D2D1_ROUNDED_RECT{D2D1_RECT_F{bx, by, bx + bar_w, by + bar_h}, rad, rad},
+                    bbr.Get());
+            }
+        }
     }
     const HRESULT end_hr = rt->EndDraw();
     if (FAILED(end_hr)) {
@@ -1095,15 +1414,10 @@ void TaskbarSlot::SetFont() {
     fmt_value_.Reset();
     if (!dwf_ || font_px_ <= 0) return;
     const wchar_t* face = theme::UiFontFamily();
-    if (FAILED(dwf_->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                      DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                      (float)font_px_, L"", &fmt_)))
-        return;
+    if (FAILED(CreateSlotTextFormat(dwf_.Get(), face, (float)font_px_, &fmt_))) return;
     // 值行小一档(0.8×)：名称/值两行层级更清晰，也为内容自适应宽度腾出空间
     const int vpx = (int)std::max(6 * dpi_ / 96, font_px_ * 4 / 5);
-    if (FAILED(dwf_->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                      DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                      (float)vpx, L"", &fmt_value_)))
+    if (FAILED(CreateSlotTextFormat(dwf_.Get(), face, (float)vpx, &fmt_value_)))
         fmt_value_ = fmt_; // 失败退化为同字号(内容仍可显示)
     // 行高:按主字号样例布局的高度(DWrite 行盒)
     Microsoft::WRL::ComPtr<IDWriteTextLayout> probe;

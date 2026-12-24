@@ -27,11 +27,11 @@ struct FlyoutIn {
 };
 
 struct FlyoutRowR {
-    RECT row{0, 0, 0, 0};      // 整行卡片
-    RECT pin_btn{0, 0, 0, 0};  // 右端快捷钉任务栏切换按钮
-    RECT runway{0, 0, 0, 0};   // 迷你续航赛跑条
-    RECT reset_row{0, 0, 0, 0}; // 额度重置倒计时行
-    RECT sub_pool{0, 0, 0, 0}; // 次级池缩进行
+    RECT row{0, 0, 0, 0};       // 整行卡片
+    RECT pin_btn{0, 0, 0, 0};   // 标题旁快捷钉任务栏切换按钮（Paint 可按标题宽度微调）
+    RECT runway{0, 0, 0, 0};    // 24 DIP 全宽体积发光主光柱（内嵌倒计时与节奏基线）
+    RECT reset_row{0, 0, 0, 0}; // 备用倒计时行（无主光柱或补充展示时使用）
+    RECT sub_pool{0, 0, 0, 0};  // 次级池内嵌条
 };
 
 struct FlyoutLayout {
@@ -39,7 +39,7 @@ struct FlyoutLayout {
     int win_h = 0;
     RECT header{0, 0, 0, 0};
     RECT btn_refresh{0, 0, 0, 0};
-    RECT btn_pause{0, 0, 0, 0};
+    RECT btn_pause{0, 0, 0, 0}; // 位于底栏左侧，与「X分前同步」合一控制自动查询暂停/恢复
     RECT btn_studio{0, 0, 0, 0};
     RECT banner{0, 0, 0, 0};
     RECT banner_action{0, 0, 0, 0};

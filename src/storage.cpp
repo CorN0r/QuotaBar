@@ -1,4 +1,5 @@
 #include "storage.hpp"
+#include "notify.hpp" // AgentTargetValid：读入时校验推送目标（命令行参数白名单）
 #include "providers.hpp"
 #include "util.hpp"
 #include "json.hpp"
@@ -160,6 +161,12 @@ std::string ConfigIo::Dump(const AppConfig& c) {
     s += std::string("\"aihot_reset_reminder\":") + (c.notify.aihot_reset_reminder ? "true" : "false") + ",";
     s += "\"reset_trigger\":" + std::to_string(c.notify.reset_trigger) + ",";
     s += "\"reset_popup_mode\":" + std::to_string(c.notify.reset_popup_mode) + ",";
+    s += std::string("\"agent_enabled\":") + (c.notify.agent_enabled ? "true" : "false") + ",";
+    s += std::string("\"agent_priority_only\":") + (c.notify.agent_priority_only ? "true" : "false") + ",";
+    s += "\"agent_target\":" + JStr(c.notify.agent_target) + ",";
+    s += "\"hermes_exe\":" + JStr(c.notify.hermes_exe) + ",";
+    s += std::string("\"daily_report_enabled\":") + (c.notify.daily_report_enabled ? "true" : "false") + ",";
+    s += "\"daily_report_hour\":" + std::to_string(c.notify.daily_report_hour) + ",";
     s += "\"kimi_threshold_pct\":" + std::to_string(c.notify.kimi_threshold_pct) + ",";
     sprintf_s(buf, "\"deepseek_threshold_cny\":%.2f", c.notify.deepseek_threshold_cny);
     s += buf;
@@ -251,13 +258,24 @@ bool ConfigIo::Load(const std::string& text, AppConfig& c) {
     c.notify.enabled = n.Find("enabled").AsBool(false);
     c.notify.reset_reminder = n.Find("reset_reminder").AsBool(true);
     c.notify.aihot_reset_reminder = n.Find("aihot_reset_reminder").AsBool(false);
-    int64_t rtrig = 0;
+    int64_t rtrig = 3;
     if (n.Find("reset_trigger").AsInt(rtrig)) {
-        c.notify.reset_trigger = (int)std::min<int64_t>(std::max<int64_t>(rtrig, 0), 2);
+        c.notify.reset_trigger = (int)std::min<int64_t>(std::max<int64_t>(rtrig, 0), 3);
     }
     int64_t rmode = 0;
     if (n.Find("reset_popup_mode").AsInt(rmode)) {
         c.notify.reset_popup_mode = (int)std::min<int64_t>(std::max<int64_t>(rmode, 0), 2);
+    }
+    c.notify.agent_enabled = n.Find("agent_enabled").AsBool(false);
+    c.notify.agent_priority_only = n.Find("agent_priority_only").AsBool(true);
+    c.notify.agent_target = n.Find("agent_target").AsString();
+    if (!notify::AgentTargetValid(c.notify.agent_target)) c.notify.agent_target = "weixin";
+    c.notify.hermes_exe = n.Find("hermes_exe").AsString();
+    if (c.notify.hermes_exe.size() > 1024) c.notify.hermes_exe.clear();
+    c.notify.daily_report_enabled = n.Find("daily_report_enabled").AsBool(false);
+    int64_t drh = 9;
+    if (n.Find("daily_report_hour").AsInt(drh)) {
+        c.notify.daily_report_hour = (int)std::min<int64_t>(std::max<int64_t>(drh, 0), 23);
     }
     int64_t thr = 20;
     if (n.Find("kimi_threshold_pct").AsInt(thr)) {
@@ -489,8 +507,11 @@ bool CacheJson::Parse(std::string_view text, CacheData& c) {
             parsed.aihot_pending.push_back(std::move(notice));
         }
     }
+    std::string drd = root->Find("daily_report_last_date").AsString();
+    if (drd.size() <= 16) parsed.daily_report_last_date = std::move(drd);
     c = std::move(parsed);
-    return any || !c.aihot_notified.empty() || !c.aihot_pending.empty();
+    return any || !c.aihot_notified.empty() || !c.aihot_pending.empty() ||
+           !c.daily_report_last_date.empty();
 }
 
 std::string CacheJson::Dump(const CacheData& c) {
@@ -525,6 +546,9 @@ std::string CacheJson::Dump(const CacheData& c) {
                  ",\"body\":" + JStr(notice.body) + '}';
         }
         s += ']';
+    }
+    if (!c.daily_report_last_date.empty()) {
+        s += ",\"daily_report_last_date\":" + JStr(c.daily_report_last_date);
     }
     s += '}';
     return s;
@@ -565,7 +589,7 @@ std::string HistoryJson::Dump(const UsageHistory& h, int64_t saved_at_utc) {
             s += "]}";
         }
         s += "],\"balance\":{";
-        if (a.balance.samples.size() >= 2) {
+        if (!a.balance.samples.empty()) {
             s += "\"currency\":" + JStr(a.balance.currency) + ",\"samples\":[";
             for (size_t i = 0; i < a.balance.samples.size(); ++i) {
                 if (i) s += ",";
